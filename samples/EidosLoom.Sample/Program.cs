@@ -1,7 +1,8 @@
-﻿using System.Diagnostics;
-using EidosLoom.Engine.Backends.Simulated;
+﻿using EidosLoom.Engine.Backends.Simulated;
+using EidosLoom.Engine.Buffers;
 using EidosLoom.Engine.Core;
 using EidosLoom.Engine.Model;
+using EidosLoom.Engine.Scheduling;
 
 // Eidos Loom — reference NCM generation simulation (Phase 1, no model weights).
 // The config miniaturizes the public weights' hierarchy (hazyresearch/ncm-checkpoints,
@@ -74,5 +75,35 @@ foreach (var (seed, result) in parallelResults)
     Console.WriteLine($"[seed {seed,5}] NFE={result.Stats.GeneratorCalls}, TTFC={result.Stats.TimeToFirstLevel.TotalMilliseconds,6:F1} ms, total={result.Stats.Total.TotalMilliseconds,6:F1} ms");
     Console.WriteLine($"  {Truncate(result.Text.Text, 88)}");
 }
+
+// --- Batched path (Phase 2): LevelSyncScheduler with buffer pool + length buckets ---
+Console.WriteLine();
+Console.WriteLine("--- Level-synchronous scheduler (buffer pool + length buckets) ---");
+var statePool = new BufferPool<float>();
+var scheduler = new LevelSyncScheduler(
+    config,
+    new SimulatedConceptGenerator(config, baseSeed: 42),
+    new SimulatedResidualReconstruction(config, baseSeed: 42),
+    new SimulatedTextDecoder(),
+    statePool: statePool,
+    maxBatchSize: 3);
+
+var batchRequests = new[]
+{
+    new GenerationRequest { TargetLength = 200, Options = new GenerationOptions { Seed = 11 } }, // bucket 256
+    new GenerationRequest { TargetLength = 200, Options = new GenerationOptions { Seed = 12 } }, // bucket 256
+    new GenerationRequest { TargetLength = 200, Options = new GenerationOptions { Seed = 13 } }, // bucket 256
+    new GenerationRequest { TargetLength = 300, Options = new GenerationOptions { Seed = 14 } }, // bucket 512
+    new GenerationRequest { TargetLength = 300, Options = new GenerationOptions { Seed = 15 } }, // bucket 512
+};
+
+var batchResults = await scheduler.RunAsync(batchRequests);
+for (int i = 0; i < batchResults.Count; i++)
+{
+    var r = batchResults[i];
+    int requested = batchRequests[i].TargetLength;
+    Console.WriteLine($"[req {i}] requested={requested,3} → tokens={r.Text.TokenIds.Count,3}, NFE={r.Stats.GeneratorCalls}, total={r.Stats.Total.TotalMilliseconds,6:F1} ms");
+}
+Console.WriteLine($"Pool: rents={statePool.TotalRents}, allocations={statePool.AllocatedBuffers}, active={statePool.ActiveBuffers} (all returned)");
 
 static string Truncate(string value, int max) => value.Length <= max ? value : value[..max] + "...";
