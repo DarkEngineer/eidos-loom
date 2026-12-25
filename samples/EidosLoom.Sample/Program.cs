@@ -3,8 +3,8 @@ using EidosLoom.Engine.Backends.Simulated;
 using EidosLoom.Engine.Core;
 using EidosLoom.Engine.Model;
 
-// Eidos Loom — referencyjna symulacja generowania NCM (Faza 1, bez wag modelu).
-// Konfiguracja miniaturyzuje hierarchię publicznych wag (hazyresearch/ncm-checkpoints,
+// Eidos Loom — reference NCM generation simulation (Phase 1, no model weights).
+// The config miniaturizes the public weights' hierarchy (hazyresearch/ncm-checkpoints,
 // TinyStories: K=12, l=[1,8,16,...,128], |V_k|=4096, d=384, L=128, BPE 8192).
 
 var config = NcmModelConfig.Create(
@@ -13,50 +13,50 @@ var config = NcmModelConfig.Create(
     codebookSizes: new[] { 256, 1024, 4096, 16384 },
     reconstructionDim: 32);
 
-// Współdzielone instancje — thread-safe dla wielu równoległych sesji
+// Shared instances — thread-safe for many parallel sessions
 var engine = new LevelwiseGenerator(
     config,
     new SimulatedConceptGenerator(config, baseSeed: 42),
     new SimulatedResidualReconstruction(config, baseSeed: 42),
     new SimulatedTextDecoder());
 
-Console.WriteLine("=== Eidos Loom — symulowana generacja NCM (level-by-level) ===");
-Console.WriteLine($"Konfiguracja: K={config.LevelCount}, l=[{string.Join(", ", config.LevelLengths)}], L=256, d={config.ReconstructionDim}");
+Console.WriteLine("=== Eidos Loom — simulated NCM generation (level-by-level) ===");
+Console.WriteLine($"Config: K={config.LevelCount}, l=[{string.Join(", ", config.LevelLengths)}], L=256, d={config.ReconstructionDim}");
 Console.WriteLine();
 
-// --- Sesja 1: strumieniowanie z podglądami poziomów (LevelDraft) ---
+// --- Session 1: streaming with level previews (LevelDraft) ---
 var request = new GenerationRequest
 {
     TargetLength = 256,
     Options = new GenerationOptions { Seed = 42, Temperature = 1.0, EmitPreviews = true },
 };
 
-Console.WriteLine("--- Sesja strumieniowa (podglądy poziomów) ---");
+Console.WriteLine("--- Streaming session (level previews) ---");
 await foreach (var e in engine.StreamAsync(request))
 {
     switch (e)
     {
         case LevelDraftEvent { Draft.Preview: not null } draftEvent:
-            Console.WriteLine($"[poziom {draftEvent.Draft.Level}/{config.LevelCount}] kody={draftEvent.Draft.Length}, t={draftEvent.Draft.Elapsed.TotalMilliseconds,7:F1} ms");
-            Console.WriteLine($"  podglad: {Truncate(draftEvent.Draft.Preview, 96)}");
+            Console.WriteLine($"[level {draftEvent.Draft.Level}/{config.LevelCount}] codes={draftEvent.Draft.Length}, t={draftEvent.Draft.Elapsed.TotalMilliseconds,7:F1} ms");
+            Console.WriteLine($"  preview: {Truncate(draftEvent.Draft.Preview, 96)}");
             break;
         case GenerationCompletedEvent completed:
             Console.WriteLine();
-            Console.WriteLine("--- Statystyki (metryki Fazy 3 w formie prototypowej) ---");
-            Console.WriteLine($"NFE (wywolania generatora): {completed.Stats.GeneratorCalls}");
-            Console.WriteLine($"TTFC (czas do pierwszego poziomu): {completed.Stats.TimeToFirstLevel.TotalMilliseconds:F1} ms");
-            Console.WriteLine($"Czas calkowity: {completed.Stats.Total.TotalMilliseconds:F1} ms");
-            Console.WriteLine($"Rozbicie: generator {completed.Stats.GeneratorMs:F1} ms | rekonstrukcja {completed.Stats.ReconstructionMs:F1} ms | dekoder {completed.Stats.DecoderMs:F1} ms");
+            Console.WriteLine("--- Stats (Phase 3 metrics, prototype form) ---");
+            Console.WriteLine($"NFE (generator calls): {completed.Stats.GeneratorCalls}");
+            Console.WriteLine($"TTFC (time to first level): {completed.Stats.TimeToFirstLevel.TotalMilliseconds:F1} ms");
+            Console.WriteLine($"Total time: {completed.Stats.Total.TotalMilliseconds:F1} ms");
+            Console.WriteLine($"Breakdown: generator {completed.Stats.GeneratorMs:F1} ms | reconstruction {completed.Stats.ReconstructionMs:F1} ms | decoder {completed.Stats.DecoderMs:F1} ms");
             Console.WriteLine();
-            Console.WriteLine("--- Finalny tekst (256 tokenow) ---");
+            Console.WriteLine("--- Final text (256 tokens) ---");
             Console.WriteLine(completed.Text.Text);
             break;
     }
 }
 
-// --- Sesje rownolegle: 4 na wspoldzielonym silniku (thread-safety) ---
+// --- Parallel sessions: 4 on a shared engine (thread safety) ---
 Console.WriteLine();
-Console.WriteLine("--- 4 sesje rownolegle (wspoldzieleny silnik) ---");
+Console.WriteLine("--- 4 parallel sessions (shared engine) ---");
 var parallelTasks = Enumerable.Range(1, 4).Select(seed => Task.Run(async () =>
 {
     var parallelRequest = new GenerationRequest
