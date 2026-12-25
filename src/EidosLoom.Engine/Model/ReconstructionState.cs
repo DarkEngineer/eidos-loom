@@ -66,4 +66,31 @@ public sealed class ReconstructionState
 
         return new ReconstructionState(level, sequenceLength, dim, (float[])values.Clone());
     }
+
+    /// <summary>
+    /// Creates a state that BORROWS the given buffer (no copy). Ownership stays
+    /// with the caller: the array must stay alive and unmodified for the lifetime
+    /// of the state, and may be returned to a <see cref="Buffers.BufferPool{T}"/>
+    /// once the state is discarded.
+    /// </summary>
+    public static ReconstructionState CreateBorrowed(int level, int sequenceLength, int dim, float[] values)
+    {
+        if (level < 0)
+            throw new ArgumentException("Level must be non-negative.", nameof(level));
+
+        if (sequenceLength <= 0)
+            throw new ArgumentException("Sequence length must be positive.", nameof(sequenceLength));
+
+        if (dim <= 0)
+            throw new ArgumentException("Latent dim must be positive.", nameof(dim));
+
+        ArgumentNullException.ThrowIfNull(values);
+
+        if (values.Length != sequenceLength * dim)
+            throw new ArgumentException(
+                $"Values length ({values.Length}) must equal sequenceLength * dim ({sequenceLength * dim}).",
+                nameof(values));
+
+        return new ReconstructionState(level, sequenceLength, dim, values);
+    }
 }

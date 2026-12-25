@@ -12,6 +12,8 @@ namespace EidosLoom.Engine.Backends.Simulated;
 /// z^(k) = z^(k-1) + R_k(e_k(r_k)).
 /// Thread safety: lazy table build via LazyInitializer.EnsureInitialized —
 /// the instance can be shared across parallel sessions.
+/// Phase 2 adds <see cref="UpdatePooled"/>: in-place writes into a caller-provided
+/// buffer (values identical to <see cref="Update"/>), for pooled scheduler runs.
 /// </summary>
 public sealed class SimulatedResidualReconstruction : IResidualReconstruction
 {
@@ -27,6 +29,45 @@ public sealed class SimulatedResidualReconstruction : IResidualReconstruction
 
     public ReconstructionState Update(GenerationContext context, LevelCodes codes)
     {
+        Validate(context, codes);
+
+        var previous = context.State;
+        int length = previous.SequenceLength;
+        int dim = previous.Dim;
+
+        var values = (float[])previous.Values.Clone();
+        Accumulate(values, context, codes, length, dim);
+
+        return ReconstructionState.Create(context.Level, length, dim, values);
+    }
+
+    public ReconstructionState UpdatePooled(GenerationContext context, LevelCodes codes, float[] target)
+    {
+        Validate(context, codes);
+        ArgumentNullException.ThrowIfNull(target);
+
+        var previous = context.State;
+        int length = previous.SequenceLength;
+        int dim = previous.Dim;
+        int expected = length * dim;
+
+        if (target.Length != expected)
+            throw new ArgumentException(
+                $"Target length ({target.Length}) must match state size ({expected}).", nameof(target));
+
+        if (ReferenceEquals(target, previous.Values))
+            throw new ArgumentException(
+                "Target buffer must not alias the previous state's values.", nameof(target));
+
+        // In-place: previous values + interpolated code contributions
+        Array.Copy(previous.Values, target, expected);
+        Accumulate(target, context, codes, length, dim);
+
+        return ReconstructionState.CreateBorrowed(context.Level, length, dim, target);
+    }
+
+    private void Validate(GenerationContext context, LevelCodes codes)
+    {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(codes.Codes);
 
@@ -38,16 +79,15 @@ public sealed class SimulatedResidualReconstruction : IResidualReconstruction
         if (codes.Codes.Count != expectedLength)
             throw new ArgumentException(
                 $"Level {level} expects {expectedLength} codes, got {codes.Codes.Count}.", nameof(codes));
+    }
 
+    /// <summary>R_k(e_k(r_k)): interpolate l_k selected embeddings into L contribution rows, added in place.</summary>
+    private void Accumulate(float[] destination, GenerationContext context, LevelCodes codes, int length, int dim)
+    {
+        int level = context.Level;
         float[] table = GetTable(level);
-        var previous = context.State;
-        int length = previous.SequenceLength;
-        int dim = previous.Dim;
-        int ell = expectedLength;
+        int ell = _config.LevelLengths[level - 1];
 
-        var values = (float[])previous.Values.Clone();
-
-        // R_k: interpolate l_k selected embeddings into L contribution rows
         for (int i = 0; i < length; i++)
         {
             double position = (double)i * ell / length;
@@ -64,11 +104,9 @@ public sealed class SimulatedResidualReconstruction : IResidualReconstruction
             {
                 float e0 = table[row0 + c];
                 float e1 = table[row1 + c];
-                values[i * dim + c] += e0 + (e1 - e0) * frac;
+                destination[i * dim + c] += e0 + (e1 - e0) * frac;
             }
         }
-
-        return ReconstructionState.Create(level, length, dim, values);
     }
 
     private float[] GetTable(int level)
