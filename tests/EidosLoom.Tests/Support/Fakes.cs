@@ -1,0 +1,83 @@
+using EidosLoom.Engine.Contracts;
+using EidosLoom.Engine.Model;
+
+namespace EidosLoom.Tests.Support;
+
+/// <summary>Generator skryptowany — zapisuje kontekst każdego wywołania i zwraca kody wg skryptu.</summary>
+internal sealed class ScriptedGenerator : IConceptGenerator
+{
+    private readonly Func<GenerationContext, LevelCodes> _script;
+
+    public List<GenerationContext> Calls { get; } = [];
+
+    public ScriptedGenerator(Func<GenerationContext, LevelCodes> script) => _script = script;
+
+    public Task<LevelCodes> PredictLevelAsync(GenerationContext context, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Calls.Add(context);
+        return Task.FromResult(_script(context));
+    }
+}
+
+/// <summary>Rekonstrukcja recordingowa —symuluje akumulację (dodaje 1.0 do stanu) i zapisuje wywołania.</summary>
+internal sealed class RecordingReconstruction : IResidualReconstruction
+{
+    public List<int> SeenStateLevels { get; } = [];
+    public List<int> CodeCounts { get; } = [];
+    public List<float> SeenValueSums { get; } = [];
+    public List<ReconstructionState> ReturnedStates { get; } = [];
+
+    public ReconstructionState Update(GenerationContext context, LevelCodes codes)
+    {
+        SeenStateLevels.Add(context.State.Level);
+        SeenValueSums.Add(context.State.Values.Sum());
+        CodeCounts.Add(codes.Codes.Count);
+
+        var values = (float[])context.State.Values.Clone();
+        for (int i = 0; i < values.Length; i++)
+            values[i] += 1f;
+
+        var next = ReconstructionState.Create(
+            context.Level, context.State.SequenceLength, context.State.Dim, values);
+        ReturnedStates.Add(next);
+        return next;
+    }
+}
+
+/// <summary>Dekoder liczący wywołania; tekst generowany funkcją ze stanu.</summary>
+internal sealed class CountingDecoder : ITextDecoder
+{
+    private readonly Func<ReconstructionState, string> _text;
+
+    public int CallCount;
+    public List<int> DecodedStateLevels { get; } = [];
+    public List<int> TokenCounts { get; } = [];
+
+    public CountingDecoder(Func<ReconstructionState, string>? text = null) =>
+        _text = text ?? (_ => "decoded");
+
+    public Task<DecodedText> DecodeAsync(
+        ReconstructionState state, GenerationOptions options, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CallCount++;
+        DecodedStateLevels.Add(state.Level);
+        var tokens = Enumerable.Range(0, state.SequenceLength).ToList();
+        TokenCounts.Add(tokens.Count);
+        return Task.FromResult(new DecodedText(tokens, _text(state)));
+    }
+}
+
+/// <summary>Helper: kody o poprawnej długości i w zakresie książek kodowych.</summary>
+internal static class CodeScript
+{
+    public static LevelCodes Correct(GenerationContext context)
+    {
+        int level = context.Level;
+        int length = context.Config.LevelLengths[level - 1];
+        int size = context.Config.CodebookSizes[level - 1];
+        var codes = Enumerable.Range(0, length).Select(i => i % size).ToList();
+        return new LevelCodes(level, codes);
+    }
+}
