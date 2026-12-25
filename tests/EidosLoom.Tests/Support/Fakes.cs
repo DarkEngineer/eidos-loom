@@ -81,3 +81,46 @@ internal static class CodeScript
         return new LevelCodes(level, codes);
     }
 }
+
+/// <summary>
+/// Recording batched generator — returns <see cref="CodeScript.Correct"/> per context and
+/// records every batch call (level, batch size, sequence length) for scheduler assertions.
+/// Optional callback after each batch (e.g. to trigger cancellation in tests).
+/// </summary>
+internal sealed class RecordingBatchGenerator : ILevelBatchedGenerator
+{
+    public List<(int Level, int BatchSize, int SequenceLength)> Calls { get; } = [];
+
+    private readonly Action<int>? _afterBatch;
+
+    public RecordingBatchGenerator(Action<int>? afterBatch = null) => _afterBatch = afterBatch;
+
+    public Task<LevelCodes> PredictLevelAsync(GenerationContext context, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(CodeScript.Correct(context));
+    }
+
+    public Task<IReadOnlyList<LevelCodes>> PredictLevelBatchAsync(
+        IReadOnlyList<GenerationContext> contexts, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (contexts.Count == 0)
+            return Task.FromResult<IReadOnlyList<LevelCodes>>(Array.Empty<LevelCodes>());
+
+        int level = contexts[0].Level;
+        int length = contexts[0].State.SequenceLength;
+        foreach (var context in contexts)
+        {
+            if (context.Level != level || context.State.SequenceLength != length)
+                throw new ArgumentException("Batch contexts must share level and state shape.");
+        }
+
+        Calls.Add((level, contexts.Count, length));
+        _afterBatch?.Invoke(level);
+
+        return Task.FromResult<IReadOnlyList<LevelCodes>>(
+            contexts.Select(CodeScript.Correct).ToList());
+    }
+}
