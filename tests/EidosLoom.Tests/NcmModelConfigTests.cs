@@ -4,7 +4,7 @@ using Xunit;
 namespace EidosLoom.Tests;
 
 /// <summary>
-/// Faza 0: walidacja parametrów hierarchii NCM (K, l_k, |V_k|, d) zgodnie z
+/// Phase 0: validation of NCM hierarchy parameters (K, l_k, |V_k|, d) per
 /// arXiv:2610.14162 §3.3: l_1 < l_2 < ... < l_K = L, |V_k| > 0, d > 0.
 /// </summary>
 public class NcmModelConfigTests
@@ -43,7 +43,7 @@ public class NcmModelConfigTests
     [Fact]
     public void Create_WhenLevelLengthsNotStrictlyIncreasing_Throws()
     {
-        // Paper: l_1 < l_2 < ... < l_K (scisle rosnace)
+        // Paper: l_1 < l_2 < ... < l_K (strictly increasing)
         Assert.Throws<ArgumentException>(() =>
             NcmModelConfig.Create(3, new[] { 16, 4, 64 }, new[] { 64, 256, 1024 }, 8));
         Assert.Throws<ArgumentException>(() =>
@@ -81,8 +81,8 @@ public class NcmModelConfigTests
     [Fact]
     public void Create_ExposesImmutableCollections()
     {
-        // Thread-safety: konfiguracja współdzielona między sesjami —
-        // mutacja przez rzutowanie na IList musi być niemożliwa.
+        // Thread safety: config shared across sessions —
+        // mutation via IList cast must be impossible.
         var config = Valid();
 
         Assert.Throws<NotSupportedException>(() => ((IList<int>)config.LevelLengths)[0] = 99);

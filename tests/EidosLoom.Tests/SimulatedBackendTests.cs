@@ -6,8 +6,8 @@ using Xunit;
 namespace EidosLoom.Tests;
 
 /// <summary>
-/// Referencyjny symulowany backend (brak wag NCM — wagi są publiczne na HF,
-/// ale backend ONNX to Faza 2+): determinizm, zakresy kodów, kształty stanu.
+/// Reference simulated backend (no NCM weights — the weights are public on HF,
+/// but the ONNX backend is Phase 2+): determinism, code ranges, state shapes.
 /// </summary>
 public class SimulatedBackendTests
 {
@@ -86,7 +86,7 @@ public class SimulatedBackendTests
         Assert.Equal(1, next.Level);
         Assert.Equal(8 * 4, next.Values.Length);
         Assert.NotEqual(state.Values.Sum(), next.Values.Sum());
-        Assert.Equal(0f, state.Values.Sum()); // poprzedni stan niemutowalny
+        Assert.Equal(0f, state.Values.Sum()); // previous state is immutable
     }
 
     [Fact]
@@ -110,7 +110,7 @@ public class SimulatedBackendTests
     [Fact]
     public void SimulatedVocabulary_ExposesImmutableList()
     {
-        // Thread-safety: statyczne słownictwo współdzielone między sesjami
+        // Thread safety: static vocabulary shared across sessions
         Assert.Throws<NotSupportedException>(() => ((IList<string>)SimulatedVocabulary.Words)[0] = "x");
     }
 }

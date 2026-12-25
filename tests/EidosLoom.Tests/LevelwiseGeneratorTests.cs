@@ -8,9 +8,9 @@ using Xunit;
 namespace EidosLoom.Tests;
 
 /// <summary>
-/// Faza 1: pętla generowania level-by-level — wywołania komponentów,
-/// akumulacja stanu, walidacja kodów, strumieniowanie (LevelDraft) i anulowanie.
-/// Konfiguracja testowa: K=3, l=[2,4,8], |V_k|=[8,16,32], d=4, L=8.
+/// Phase 1: level-by-level generation loop — component calls,
+/// state accumulation, code validation, streaming (LevelDraft) and cancellation.
+/// Test config: K=3, l=[2,4,8], |V_k|=[8,16,32], d=4, L=8.
 /// </summary>
 public class LevelwiseGeneratorTests
 {
@@ -96,7 +96,7 @@ public class LevelwiseGeneratorTests
         await Engine(new ScriptedGenerator(CodeScript.Correct), rec, new CountingDecoder())
             .GenerateAsync(Request());
 
-        // stan wejściowy rekonstrukcji: z^(0)=0 (suma 0), potem z^(1), z^(2) — suma rośnie
+        // reconstruction input state: z^(0)=0 (sum 0), then z^(1), z^(2) — sum grows
         Assert.Equal(new[] { 0, 1, 2 }, rec.SeenStateLevels);
         Assert.Equal(new[] { 2, 4, 8 }, rec.CodeCounts);
         Assert.Equal(0f, rec.SeenValueSums[0]);
@@ -108,7 +108,7 @@ public class LevelwiseGeneratorTests
     [Fact]
     public async Task GenerateAsync_WhenGeneratorReturnsWrongCodeCount_Throws()
     {
-        var gen = new ScriptedGenerator(ctx => new LevelCodes(ctx.Level, new[] { 0, 1 })); // zawsze 2 kody
+        var gen = new ScriptedGenerator(ctx => new LevelCodes(ctx.Level, new[] { 0, 1 })); // always 2 codes
         var engine = Engine(gen, new RecordingReconstruction(), new CountingDecoder());
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => engine.GenerateAsync(Request()));
@@ -117,7 +117,7 @@ public class LevelwiseGeneratorTests
     [Fact]
     public async Task GenerateAsync_WhenCodeOutOfRange_Throws()
     {
-        // kody o POPRAWNEJ długości poziomu, ale poza zakresem [0, |V_k|)
+        // codes with the CORRECT level length but outside the range [0, |V_k|)
         var tooBig = new ScriptedGenerator(ctx => new LevelCodes(
             ctx.Level,
             Enumerable.Repeat(999, ctx.Config.LevelLengths[ctx.Level - 1]).ToList()));
@@ -181,7 +181,7 @@ public class LevelwiseGeneratorTests
             texts.Add(t);
         }
 
-        // podglądy poziomów 1..K +(finalny tekst = dekodowanie z^(K))
+        // level previews 1..K + (final text = decoding of z^(K))
         Assert.Equal(new[] { "S1", "S2", "S3", "S3" }, texts);
     }
 

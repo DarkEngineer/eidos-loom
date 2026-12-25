@@ -4,7 +4,7 @@ using Xunit;
 namespace EidosLoom.Tests;
 
 /// <summary>
-/// Stan kumulatywnej rekonstrukcji z^(k) — ksztalt L x d, wartosci zerpelowane na starcie.
+/// Cumulative reconstruction state z^(k) — L x d shape, zero values at start.
 /// </summary>
 public class ReconstructionStateTests
 {
@@ -51,8 +51,8 @@ public class ReconstructionStateTests
     [Fact]
     public void Create_CopiesInputValues_CallerMutationCannotCorruptState()
     {
-        // Thread-safety: Create przejmuje własną kopię — współdzielony stan
-        // między sesjami nie może być skorumpowany przez mutacje wejścia.
+        // Thread safety: Create takes its own copy — shared state
+        // across sessions cannot be corrupted by input mutations.
         var values = new float[] { 1f, 2f, 3f, 4f };
         var state = ReconstructionState.Create(1, 2, 2, values);
 

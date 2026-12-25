@@ -3,7 +3,7 @@ using EidosLoom.Engine.Model;
 
 namespace EidosLoom.Tests.Support;
 
-/// <summary>Generator skryptowany — zapisuje kontekst każdego wywołania i zwraca kody wg skryptu.</summary>
+/// <summary>Scripted generator — records the context of every call and returns codes per script.</summary>
 internal sealed class ScriptedGenerator : IConceptGenerator
 {
     private readonly Func<GenerationContext, LevelCodes> _script;
@@ -20,7 +20,7 @@ internal sealed class ScriptedGenerator : IConceptGenerator
     }
 }
 
-/// <summary>Rekonstrukcja recordingowa —symuluje akumulację (dodaje 1.0 do stanu) i zapisuje wywołania.</summary>
+/// <summary>Recording reconstruction — simulates accumulation (adds 1.0 to the state) and records calls.</summary>
 internal sealed class RecordingReconstruction : IResidualReconstruction
 {
     public List<int> SeenStateLevels { get; } = [];
@@ -45,7 +45,7 @@ internal sealed class RecordingReconstruction : IResidualReconstruction
     }
 }
 
-/// <summary>Dekoder liczący wywołania; tekst generowany funkcją ze stanu.</summary>
+/// <summary>Counting decoder; text generated from the state by a function.</summary>
 internal sealed class CountingDecoder : ITextDecoder
 {
     private readonly Func<ReconstructionState, string> _text;
@@ -69,7 +69,7 @@ internal sealed class CountingDecoder : ITextDecoder
     }
 }
 
-/// <summary>Helper: kody o poprawnej długości i w zakresie książek kodowych.</summary>
+/// <summary>Helper: codes with the correct length and within codebook range.</summary>
 internal static class CodeScript
 {
     public static LevelCodes Correct(GenerationContext context)

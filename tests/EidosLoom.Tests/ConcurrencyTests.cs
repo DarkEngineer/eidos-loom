@@ -6,8 +6,8 @@ using Xunit;
 namespace EidosLoom.Tests;
 
 /// <summary>
-/// Wymaganie: wiele sesji jednocześnie na WSPÓŁDZIELONYCH instancjach silnika
-/// i backendów — determinizm per seed, izolacja stanów, brak wyścigów.
+/// Requirement: many sessions at once on SHARED engine and backend
+/// instances — determinism per seed, state isolation, no races.
 /// </summary>
 public class ConcurrencyTests
 {
@@ -17,7 +17,7 @@ public class ConcurrencyTests
     [Fact]
     public async Task ConcurrentSessions_SharedEngine_ProduceDeterministicIsolatedResults()
     {
-        // Jedna instancja silnika + backendów współdzielona przez wszystkie sesje
+        // One engine + backend instance shared by all sessions
         var engine = new LevelwiseGenerator(
             Config,
             new SimulatedConceptGenerator(Config, baseSeed: 42),
@@ -26,7 +26,7 @@ public class ConcurrencyTests
 
         const int sessions = 16;
         var seeds = Enumerable.Range(0, sessions).Select(i => i * 13).ToArray();
-        seeds[^1] = seeds[0]; // powtórz pierwszy seed — determinizm pomimo równoległości
+        seeds[^1] = seeds[0]; // repeat the first seed — determinism despite parallelism
 
         var tasks = seeds.Select(seed => Task.Run(async () =>
         {
@@ -48,11 +48,11 @@ public class ConcurrencyTests
             Assert.Equal(3, r.Stats.GeneratorCalls);
         });
 
-        // Te same ziarna → identyczne wyniki mimo równoległego wykonania
+        // Same seeds → identical results despite parallel execution
         Assert.Equal(results[0].Text.Text, results[^1].Text.Text);
         Assert.Equal(results[0].Text.TokenIds, results[^1].Text.TokenIds);
 
-        // Różne ziarna → różne sekwencje tokenów (brak przecieku stanów między sesjami)
+        // Different seeds → different token sequences (no state leakage across sessions)
         var distinct = results
             .Take(sessions - 1)
             .Select(r => string.Join(',', r.Text.TokenIds))
@@ -90,6 +90,6 @@ public class ConcurrencyTests
             Enumerable.Range(0, 8).Select(i => RunOnceAsync(i * 101)));
 
         Assert.All(batch, t => Assert.False(string.IsNullOrWhiteSpace(t)));
-        Assert.Equal(batch[0], await RunOnceAsync(0)); // determinizm ponownego uruchomienia
+        Assert.Equal(batch[0], await RunOnceAsync(0)); // determinism of a re-run
     }
 }
