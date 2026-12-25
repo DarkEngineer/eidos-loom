@@ -1,64 +1,64 @@
 # Eidos Loom
 
-**Silnik inferencji Next-Concept Modeling (NCM) w .NET** — alternatywa dla autoregresyjnego next-token prediction: model generuje *hierarchię kodów pojęć* od zgrubnych do drobnych, a wszystkie kody wewnątrz poziomu są generowane **równolegle** (jeden forward pass na poziom).
+**A Next-Concept Modeling (NCM) inference engine for .NET** — an alternative to autoregressive next-token prediction: the model generates a *hierarchy of concept codes* from coarse to fine, and all codes within a level are generated **in parallel** (one forward pass per level).
 
-Realizacja planu wdrożenia NCM (Fazy 0–4) — dokument w [`docs/plan-wdrozenia.md`](docs/plan-wdrozenia.md).
+Implementation of the NCM deployment plan (Phases 0–4) — document in [`docs/implementation-plan.md`](docs/implementation-plan.md).
 
-## Czym jest NCM?
+## What is NCM?
 
-Next-Concept Modeling (Kumbong et al., 2026) to dwuetapowy framework *coarse-to-fine*:
+Next-Concept Modeling (Kumbong et al., 2026) is a two-step *coarse-to-fine* framework:
 
-1. **Zamrożony wieloskalowy rezydualny tokenizer (VQ-VAE)** — koduje tekst na hierarchię K poziomów dyskretnych kodów: ℓ₁ < ℓ₂ < … < ℓ_K = L, gdzie każdy poziom k ma książkę kodową V_k o rozmiarze |V_k|.
-2. **Współdzielony Transformer (generator pojęć)** — dla każdego poziomu k przewiduje **równolegle** wszystkie ℓ_k kodów, warunkowane skumulowaną rekonstrukcją poprzednich poziomów ẑ⁽ᵏ⁻¹⁾.
-3. **Rekonstrukcja rezydualna i dekoder tekstu** — ẑ⁽ᵏ⁾ = ẑ⁽ᵏ⁻¹⁾ + R_k(e_k(r_k)), gdzie operator R_k mapuje wybrane wektory książek kodowych (ℓ_k × d) na wkład długości L. Dekoder mapuje ẑ⁽ᴷ⁾ na sekwencję L tokenów.
+1. **Frozen multi-scale residual tokenizer (VQ-VAE)** — encodes text into a hierarchy of K levels of discrete codes: ℓ₁ < ℓ₂ < … < ℓ_K = L, where each level k has a codebook V_k of size |V_k|.
+2. **Shared Transformer (concept generator)** — for each level k it predicts **in parallel** all ℓ_k codes, conditioned on the cumulative reconstruction of previous levels ẑ⁽ᵏ⁻¹⁾.
+3. **Residual reconstruction and text decoder** — ẑ⁽ᵏ⁾ = ẑ⁽ᵏ⁻¹⁾ + R_k(e_k(r_k)), where operator R_k maps selected codebook vectors (ℓ_k × d) to a length-L contribution. The decoder maps ẑ⁽ᴷ⁾ to a sequence of L tokens.
 
-Zgodnie z paperem: 21× szybciej od najsilniejszego basenu dyfuzyjnego na LM1B, 10× na OpenWebText, 31× na XSum — przy lepszej generatywnej perplexity.
+Per the paper: 21× faster than the strongest diffusion baseline on LM1B, 10× on OpenWebText, 31× on XSum — with better generative perplexity.
 
-## Faza 0 — wyniki weryfikacji (2026-12-25)
+## Phase 0 — verification results (2026-12-25)
 
-| Artefakt | Status |
+| Artifact | Status |
 |---|---|
-| Paper [arXiv:2610.14162](https://arxiv.org/abs/2610.14162) | ✅ Zweryfikowany (v1, 2026-10-09; Kumbong, Khare, Mlauzi, Woen, Ding, Buchanan, Arora, Mirhoseini, Ré) |
-| Kod referencyjny | ✅ Publiczny — [HazyResearch/ncm](https://github.com/HazyResearch/ncm) (PyTorch) |
-| Wagi | ✅ Publiczne — [hazyresearch/ncm-checkpoints](https://huggingface.co/collections/hazyresearch/ncm) (XSum, WMT14, Sudoku ×3, LM1B ×3, TinyStories, OWT) |
-| Parametry referencyjne (TinyStories) | K=12, ℓ=[1,8,16,24,32,40,52,64,76,92,108,128], \|V_k\|=4096, d=384, L=128, BPE 8192 |
+| Paper [arXiv:2610.14162](https://arxiv.org/abs/2610.14162) | ✅ Verified (v1, 2026-10-09; Kumbong, Khare, Mlauzi, Woen, Ding, Buchanan, Arora, Mirhoseini, Ré) |
+| Reference code | ✅ Public — [HazyResearch/ncm](https://github.com/HazyResearch/ncm) (PyTorch) |
+| Weights | ✅ Public — [hazyresearch/ncm-checkpoints](https://huggingface.co/collections/hazyresearch/ncm) (XSum, WMT14, Sudoku ×3, LM1B ×3, TinyStories, OWT) |
+| Reference parameters (TinyStories) | K=12, ℓ=[1,8,16,24,32,40,52,64,76,92,108,128], \|V_k\|=4096, d=384, L=128, BPE 8192 |
 
-Ważne detale architektoniczne z papera (§3.3): dekoder mapuje **dowolną** rekonstrukcję ẑ⁽ᵏ⁾ na rozkłady tokenów (trening nested dropout uczy tego częściowych rekonstrukcji) — podglądy poziomów pośrednich (`LevelDraft`) są więc pierwszorzędnym scenariuszem, nie obejściem.
+Important architectural detail from the paper (§3.3): the decoder maps **any** reconstruction ẑ⁽ᵏ⁾ to token distributions (nested-dropout training teaches it partial reconstructions) — intermediate level previews (`LevelDraft`) are therefore a first-class scenario, not a workaround.
 
-## Status: Fazy 0–1 ukończone
+## Status: Phases 0–1 complete
 
-- **Kontrakty** (`src/EidosLoom.Engine/Contracts/`): `IConceptGenerator`, `IResidualReconstruction`, `ITextDecoder` — warstwa orkiestracji odseparowana od backendu obliczeniowego.
-- **Konfiguracja** (`Model/NcmModelConfig`): K, ℓ_k, |V_k|, d z pełną walidacją (ℓ ściśle rosnące, rozmiary dodatnie).
-- **Pętla poziomów** (`Core/LevelwiseGenerator`): ẑ⁽⁰⁾ = 0 → k = 1..K → kody → ẑ⁽ᵏ⁾ → podgląd/dekodowanie. Obsługa `CancellationToken`, strumieniowanie `IAsyncEnumerable<GenerationEvent>` ze snapshotami `LevelDraft` oraz metryki NFE/TTFC/rozbicie czasu.
-- **Backend symulowany** (`Backends/Simulated/`): deterministyczna referencja do uruchomień end-to-end bez wag (testy + demo). Produkcyjny backend ONNX z wag HF — follow-up.
-- **Testy**: 34 unit testy (xUnit, .NET 11).
+- **Contracts** (`src/EidosLoom.Engine/Contracts/`): `IConceptGenerator`, `IResidualReconstruction`, `ITextDecoder` — the orchestration layer is separated from the compute backend.
+- **Config** (`Model/NcmModelConfig`): K, ℓ_k, |V_k|, d with full validation (ℓ strictly increasing, sizes positive).
+- **Level loop** (`Core/LevelwiseGenerator`): ẑ⁽⁰⁾ = 0 → k = 1..K → codes → ẑ⁽ᵏ⁾ → preview/decoding. `CancellationToken` support, `IAsyncEnumerable<GenerationEvent>` streaming with `LevelDraft` snapshots, and NFE/TTFC/time-breakdown metrics.
+- **Simulated backend** (`Backends/Simulated/`): deterministic reference for end-to-end runs without weights (tests + demo). Production ONNX backend from HF weights — follow-up.
+- **Tests**: 34 unit tests (xUnit, .NET 11).
 
-### Thread-safety
+### Thread safety
 
-Pojedyncza instancja `LevelwiseGenerator` (i backendów symulowanych) może być współdzielona przez **wiele równoległych sesji**: pętla używa wyłącznie zmiennych lokalnych, `ReconstructionState` jest niemutowalny (defensive copy w `Create`), konfiguracja eksponuje kolekcje tylko-do-odczytu (`Array.AsReadOnly`), leniwa budowa tabel kodowych jest thread-safe (`LazyInitializer`). Zweryfikowane testami `ConcurrencyTests` (16 sesji równoległych na współdzielonym silniku + 8 równoległych enumeracji `StreamAsync`; determinizm per seed zachowany).
+A single `LevelwiseGenerator` instance (and the simulated backends) can be shared across **many parallel sessions**: the loop uses only local variables, `ReconstructionState` is immutable (defensive copy in `Create`), the config exposes read-only collections (`Array.AsReadOnly`), and lazy codebook table building is thread-safe (`LazyInitializer`). Verified by `ConcurrencyTests` (16 parallel sessions on a shared engine + 8 parallel `StreamAsync` enumerations; per-seed determinism preserved).
 
-## Uruchomienie
+## Running
 
 ```bash
-dotnet test                                       # 34 testy
-dotnet run --project samples/EidosLoom.Sample     # demo: podglądy poziomów + 4 sesje równoległe
+dotnet test                                       # 34 tests
+dotnet run --project samples/EidosLoom.Sample     # demo: level previews + 4 parallel sessions
 ```
 
-## Roadmapa (Fazy 2–4 planu)
+## Roadmap (Phases 2–4 of the plan)
 
-- **Faza 2** — pamięć i przepustowość: osobne pule buforów dla ẑ⁽ᵏ⁻¹⁾, kodów r₁:K i aktywacji dekodera; *level-synchronous batching* (grupowanie żądań po bieżącym poziomie k); bucketowanie długości L.
-- **Faza 3** — benchmarki: NFE, TTFC, czas domknięcia poziomu K, rozbicie czasu (generator vs rekonstrukcja vs dekoder), percentyle p50/p95/p99, szczyt VRAM/RAM; `BenchmarkDotNet` + `System.Diagnostics.Metrics`.
-- **Faza 4** — testy ablacyjne: osobna kwantyzacja generatora vs zamrożonego VQ/dekodera, narzut zmiennej długości odpowiedzi, decyzja go/no-go vs dojrzałe silniki NTP.
-- **Backend produkcyjny** — eksport `tokenizer.pt` / `generator.pt` z wag HF do ONNX Runtime; kontrakty są już na to przygotowane.
+- **Phase 2** — memory and bandwidth: separate buffer pools for ẑ⁽ᵏ⁻¹⁾, codes r₁:K and decoder activations; *level-synchronous batching* (grouping requests by current level k); length-L bucketing.
+- **Phase 3** — benchmarks: NFE, TTFC, level-K completion time, time breakdown (generator vs reconstruction vs decoder), p50/p95/p99 percentiles, peak VRAM/RAM; `BenchmarkDotNet` + `System.Diagnostics.Metrics`.
+- **Phase 4** — ablations: separate quantization of the generator vs the frozen VQ/decoder, variable-length response overhead, go/no-go decision vs mature NTP engines.
+- **Production backend** — export `tokenizer.pt` / `generator.pt` from HF weights to ONNX Runtime; the contracts are already prepared for it.
 
-## Źródła
+## Sources
 
 1. Kumbong et al. (2026), *Next-Concept Modeling: Fast, Parallel Coarse-to-Fine Text Generation* — <https://arxiv.org/abs/2610.14162>
 2. Barrault et al. / Meta FAIR (2024), *Large Concept Models: Language Modeling in a Sentence Representation Space* — <https://arxiv.org/abs/2412.08821>
-3. Microsoft ONNX Runtime w .NET — <https://onnxruntime.ai/docs/get-started/with-csharp.html>
+3. Microsoft ONNX Runtime in .NET — <https://onnxruntime.ai/docs/get-started/with-csharp.html>
 4. BenchmarkDotNet — <https://benchmarkdotnet.org/>
 5. `System.Diagnostics.Metrics` — <https://learn.microsoft.com/en-us/dotnet/core/diagnostics/metrics>
 
 ---
 
-*Repo: `dark-eternity/eidos-loom` (Forgejo, https://git.home.internal/dark-eternity/eidos-loom). Cel: .NET 11 (STS; powrót do .NET 10 LTS = zmiana TFM w 3 plikach csproj).*
+*Repo: `dark-eternity/eidos-loom` (Forgejo, https://git.home.internal/dark-eternity/eidos-loom). Target: .NET 11 (STS; reverting to .NET 10 LTS = TFM change in 3 csproj files).*
