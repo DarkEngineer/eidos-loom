@@ -6,18 +6,18 @@ using EidosLoom.Engine.Model;
 namespace EidosLoom.Engine.Core;
 
 /// <summary>
-/// Orkiestrator generowania level-by-level (Faza 1 planu):
-/// 1. Inicjalizacja z^(0) = 0 o kształcie L×d.
-/// 2. Dla k = 1..K: IConceptGenerator (równoległe próbkowanie l_k kodów r_k
-///    na podstawie z^(k-1)) → IResidualReconstruction (z^(k) = z^(k-1) + R_k(e_k(r_k)))
-///    → opcjonalnie ITextDecoder (podgląd LevelDraft).
-/// 3. ITextDecoder dla z^(K) → tokeny + tekst długości L.
-/// Obsługuje anulowanie (CancellationToken) i strumieniowanie IAsyncEnumerable.
+/// Orchestrator of level-by-level generation (Phase 1 of the plan):
+/// 1. Initialize z^(0) = 0 with shape L×d.
+/// 2. For k = 1..K: IConceptGenerator (parallel sampling of l_k codes r_k
+///    from z^(k-1)) → IResidualReconstruction (z^(k) = z^(k-1) + R_k(e_k(r_k)))
+///    → optionally ITextDecoder (LevelDraft preview).
+/// 3. ITextDecoder for z^(K) → tokens + text of length L.
+/// Supports cancellation (CancellationToken) and IAsyncEnumerable streaming.
 ///
-/// Thread-safety: jedna instancja może być współdzielona przez wiele równoległych
-/// sesji — StreamAsync/GenerateAsync używają wyłącznie zmiennych lokalnych, a każda
-/// enumeracja ma własną maszynę stanu. Współdzielone komponenty (config, backendy)
-/// muszą być thread-safe; dostarczone backendy symulowane spełniają ten wymóg.
+/// Thread safety: a single instance can be shared across many parallel
+/// sessions — StreamAsync/GenerateAsync use only local variables, and each
+/// enumeration has its own state machine. Shared components (config, backends)
+/// must be thread-safe; the bundled simulated backends meet this requirement.
 /// </summary>
 public sealed class LevelwiseGenerator
 {
@@ -39,8 +39,8 @@ public sealed class LevelwiseGenerator
     }
 
     /// <summary>
-    /// Pełne strumieniowanie: LevelDraftEvent po każdym poziomie
-    /// + GenerationCompletedEvent na końcu.
+    /// Full streaming: LevelDraftEvent after every level
+    /// + GenerationCompletedEvent at the end.
     /// </summary>
     public async IAsyncEnumerable<GenerationEvent> StreamAsync(
         GenerationRequest request,
@@ -120,7 +120,7 @@ public sealed class LevelwiseGenerator
         yield return new GenerationCompletedEvent(finalText!, stats);
     }
 
-    /// <summary>Generowanie bezstrumieniowe — zbiera pełny wynik (tekst + migawki + statystyki).</summary>
+    /// <summary>Non-streaming generation — collects the full result (text + snapshots + statistics).</summary>
     public async Task<GenerationResult> GenerateAsync(
         GenerationRequest request,
         CancellationToken cancellationToken = default)
@@ -147,8 +147,8 @@ public sealed class LevelwiseGenerator
     }
 
     /// <summary>
-    /// Strumień tekstu dla UI: podgląd każdego poziomu (gdy EmitPreviews)
-    /// + finalny tekst na końcu.
+    /// Text stream for UI: preview of each level (when EmitPreviews)
+    /// + final text at the end.
     /// </summary>
     public async IAsyncEnumerable<string> StreamTextAsync(
         GenerationRequest request,

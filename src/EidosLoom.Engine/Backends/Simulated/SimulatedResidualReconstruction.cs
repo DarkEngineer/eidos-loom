@@ -5,13 +5,13 @@ using EidosLoom.Engine.Model;
 namespace EidosLoom.Engine.Backends.Simulated;
 
 /// <summary>
-/// Referencyjna symulowana rekonstrukcja rezydualna: książki kodowe V_k jako
-/// deterministyczne tablice pseudo-losowe (|V_k| × d), a operator R_k
-/// symulowany liniową interpolacją wektorów embeddingów z l_k wierszy do L
-/// wierszy (odpowiednik uczonej up-projekcji z papera, eq. 8):
+/// Reference simulated residual reconstruction: codebooks V_k as deterministic
+/// pseudo-random tables (|V_k| × d), and operator R_k simulated as linear
+/// interpolation of embedding vectors from l_k rows to L rows
+/// (stand-in for the paper's learned up-projection, eq. 8):
 /// z^(k) = z^(k-1) + R_k(e_k(r_k)).
-/// Thread-safety: leniwa budowa tablic przez LazyInitializer.EnsureInitialized —
-/// instancja może być współdzielona między równoległymi sesjami.
+/// Thread safety: lazy table build via LazyInitializer.EnsureInitialized —
+/// the instance can be shared across parallel sessions.
 /// </summary>
 public sealed class SimulatedResidualReconstruction : IResidualReconstruction
 {
@@ -47,7 +47,7 @@ public sealed class SimulatedResidualReconstruction : IResidualReconstruction
 
         var values = (float[])previous.Values.Clone();
 
-        // R_k: interpolacja l_k wybranych embeddingów do L wierszy wkładu
+        // R_k: interpolate l_k selected embeddings into L contribution rows
         for (int i = 0; i < length; i++)
         {
             double position = (double)i * ell / length;

@@ -4,11 +4,11 @@ using EidosLoom.Engine.Model;
 namespace EidosLoom.Engine.Backends.Simulated;
 
 /// <summary>
-/// Referencyjny symulowany generator pojęć (Faza 1 planu — brak wag modelu):
-/// deterministyczne pseudo-losowe kody per poziom, zależne od ziarna bazowego,
-/// ziarna użytkownika, numeru poziomu i sumy kontrolnej stanu z^(k-1).
-/// Zastępuje produkcyjny Transformer (ONNX Runtime / backend natywny);
-/// kontrakt <see cref="IConceptGenerator"/> jest identyczny dla obu wariantów.
+/// Reference simulated concept generator (Phase 1 of the plan — no model weights):
+/// deterministic pseudo-random codes per level, derived from the base seed,
+/// the user seed, the level number and a checksum of state z^(k-1).
+/// Stands in for the production Transformer (ONNX Runtime / native backend);
+/// the <see cref="IConceptGenerator"/> contract is identical for both variants.
 /// </summary>
 public sealed class SimulatedConceptGenerator : IConceptGenerator
 {
@@ -43,7 +43,7 @@ public sealed class SimulatedConceptGenerator : IConceptGenerator
 
     private int SeedFor(GenerationContext context, int level)
     {
-        // Miks: ziarno bazowe + ziarno opcji + checksum stanu (kody zależne od z^(k-1)) + poziom
+        // Mix: base seed + options seed + state checksum (codes depend on z^(k-1)) + level
         unchecked
         {
             int h = 17;

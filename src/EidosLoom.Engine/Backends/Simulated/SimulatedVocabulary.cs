@@ -1,9 +1,9 @@
 namespace EidosLoom.Engine.Backends.Simulated;
 
 /// <summary>
-/// Deterministyczne „słownictwo" symulowanego dekodera — zastępczy kodownik
-/// (produkcyjne wagi NCM używają BPE 8192, patrz hazyresearch/ncm-checkpoints).
-/// Thread-safety: lista tylko-do-odczytu (Array.AsReadOnly), współdzielona statycznie.
+/// Deterministic "vocabulary" for the simulated decoder — a stand-in tokenizer
+/// (production NCM weights use BPE 8192, see hazyresearch/ncm-checkpoints).
+/// Thread safety: read-only list (Array.AsReadOnly), shared statically.
 /// </summary>
 public static class SimulatedVocabulary
 {

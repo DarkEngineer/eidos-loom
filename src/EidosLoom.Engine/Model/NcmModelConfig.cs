@@ -1,32 +1,32 @@
 namespace EidosLoom.Engine.Model;
 
 /// <summary>
-/// Statyczne parametry hierarchii NCM (arXiv:2610.14162 §3.3):
-/// K poziomów, długości l_1 &lt; l_2 &lt; ... &lt; l_K, rozmiary książek kodowych |V_k|
-/// oraz wymiar latenty d.
+/// Static NCM hierarchy parameters (arXiv:2610.14162 §3.3):
+/// K levels, lengths l_1 &lt; l_2 &lt; ... &lt; l_K, codebook sizes |V_k|
+/// and latent dimension d.
 ///
-/// Wartości referencyjne z publicznych wag (hazyresearch/ncm-checkpoints, TinyStories):
+/// Reference values from the public weights (hazyresearch/ncm-checkpoints, TinyStories):
 /// K=12, l=[1,8,16,24,32,40,52,64,76,92,108,128], |V_k|=4096, d=384, L=128.
 /// </summary>
 public sealed class NcmModelConfig
 {
-    /// <summary>Liczba poziomów hierarchii K.</summary>
+    /// <summary>Number of hierarchy levels K.</summary>
     public int LevelCount { get; }
 
-    /// <summary>Długości poziomów l_k (liczba kodów r_k na poziomie k), ściśle rosnące.</summary>
+    /// <summary>Level lengths l_k (number of r_k codes at level k), strictly increasing.</summary>
     public IReadOnlyList<int> LevelLengths { get; }
 
-    /// <summary>Rozmiary książek kodowych |V_k| dla każdego poziomu.</summary>
+    /// <summary>Codebook sizes |V_k| for each level.</summary>
     public IReadOnlyList<int> CodebookSizes { get; }
 
-    /// <summary>Wymiar latenty rekonstrukcji d (z^(k) ma kształt L×d).</summary>
+    /// <summary>Reconstruction latent dim d (z^(k) has shape L×d).</summary>
     public int ReconstructionDim { get; }
 
     private NcmModelConfig(int levelCount, int[] levelLengths, int[] codebookSizes, int reconstructionDim)
     {
         LevelCount = levelCount;
-        // Array.AsReadOnly: kolekcje tylko-do-odczytu — konfiguracja może być
-        // współdzielona między wieloma równoległymi sesjami bez ryzyka mutacji.
+        // Array.AsReadOnly: read-only collections — the config can be shared
+        // across many parallel sessions with no risk of mutation.
         LevelLengths = Array.AsReadOnly(levelLengths);
         CodebookSizes = Array.AsReadOnly(codebookSizes);
         ReconstructionDim = reconstructionDim;

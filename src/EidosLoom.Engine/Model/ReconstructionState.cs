@@ -1,23 +1,23 @@
 namespace EidosLoom.Engine.Model;
 
 /// <summary>
-/// Kumulatywna rekonstrukcja z^(k) (arXiv:2610.14162, równanie 8):
-/// kształt L×d przechowywany wiersz-majorowo. Obiekt niemutowalny —
-/// <c>IResidualReconstruction.Update</c> zwraca nowy stan, co zapewnia
-/// bezpieczeństwo wątkowe przy późniejszym level-synchronous batchingu (Faza 2).
+/// Cumulative reconstruction z^(k) (arXiv:2610.14162, equation 8):
+/// L×d shape stored row-major. Immutable object —
+/// <c>IResidualReconstruction.Update</c> returns a new state, which provides
+/// thread safety for later level-synchronous batching (Phase 2).
 /// </summary>
 public sealed class ReconstructionState
 {
-    /// <summary>Liczba zastosowanych poziomów (0 = stan początkowy z^(0) = 0).</summary>
+    /// <summary>Number of applied levels (0 = initial state z^(0) = 0).</summary>
     public int Level { get; }
 
-    /// <summary>Długość sekwencji L (liczba wierszy).</summary>
+    /// <summary>Sequence length L (number of rows).</summary>
     public int SequenceLength { get; }
 
-    /// <summary>Wymiar latenty d (liczba kolumn).</summary>
+    /// <summary>Latent dim d (number of columns).</summary>
     public int Dim { get; }
 
-    /// <summary>Wartości w układzie wiersz-majorowym (L·d). Silnik traktuje tablicę jako tylko-do-odczytu.</summary>
+    /// <summary>Values in row-major layout (L·d). The engine treats the array as read-only.</summary>
     public float[] Values { get; }
 
     private ReconstructionState(int level, int sequenceLength, int dim, float[] values)
@@ -28,7 +28,7 @@ public sealed class ReconstructionState
         Values = values;
     }
 
-    /// <summary>Tworzy stan początkowy z^(0) = 0 o kształcie L×d.</summary>
+    /// <summary>Creates the initial state z^(0) = 0 with shape L×d.</summary>
     public static ReconstructionState Zeros(int length, int dim)
     {
         if (length <= 0)
@@ -41,10 +41,10 @@ public sealed class ReconstructionState
     }
 
     /// <summary>
-    /// Tworzy stan z gotowymi wartościami (dla implementacji backendów rekonstrukcji).
-    /// Wymaga: level >= 0, shape > 0, values.Length == sequenceLength * dim.
-    /// Tablica jest KOPIOWANA — stan jest w pełni odizolowany od wywołującego,
-    /// więc ten sam state object może być bezpiecznie współdzielony między sesjami.
+    /// Creates a state from ready values (for reconstruction backend implementations).
+    /// Requires: level >= 0, shape > 0, values.Length == sequenceLength * dim.
+    /// The array is COPIED — the state is fully isolated from the caller,
+    /// so the same state object can be safely shared across sessions.
     /// </summary>
     public static ReconstructionState Create(int level, int sequenceLength, int dim, float[] values)
     {

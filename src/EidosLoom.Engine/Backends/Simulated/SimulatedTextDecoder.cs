@@ -4,10 +4,10 @@ using EidosLoom.Engine.Model;
 namespace EidosLoom.Engine.Backends.Simulated;
 
 /// <summary>
-/// Referencyjny symulowany dekoder tekstu: mapuje rekonstrukcję z (dowolny
-/// poziom k, także częściowy — wzorzec treningowy nested dropout, paper §3.3)
-/// na L tokenów przez deterministyczny hash stanu, a tokeny na słowa z
-/// <see cref="SimulatedVocabulary"/>. Zastępuje dekoder VQ-VAE z realnych wag.
+/// Reference simulated text decoder: maps a reconstruction z (any level k,
+/// including partial — the nested dropout training pattern, paper §3.3)
+/// to L tokens via a deterministic state hash, and tokens to words from
+/// <see cref="SimulatedVocabulary"/>. Stands in for the VQ-VAE decoder of the real weights.
 /// </summary>
 public sealed class SimulatedTextDecoder : ITextDecoder
 {
