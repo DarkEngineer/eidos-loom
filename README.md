@@ -31,7 +31,7 @@ Ważne detale architektoniczne z papera (§3.3): dekoder mapuje **dowolną** rek
 - **Konfiguracja** (`Model/NcmModelConfig`): K, ℓ_k, |V_k|, d z pełną walidacją (ℓ ściśle rosnące, rozmiary dodatnie).
 - **Pętla poziomów** (`Core/LevelwiseGenerator`): ẑ⁽⁰⁾ = 0 → k = 1..K → kody → ẑ⁽ᵏ⁾ → podgląd/dekodowanie. Obsługa `CancellationToken`, strumieniowanie `IAsyncEnumerable<GenerationEvent>` ze snapshotami `LevelDraft` oraz metryki NFE/TTFC/rozbicie czasu.
 - **Backend symulowany** (`Backends/Simulated/`): deterministyczna referencja do uruchomień end-to-end bez wag (testy + demo). Produkcyjny backend ONNX z wag HF — follow-up.
-- **Testy**: 34 unit testy (xUnit, .NET 10).
+- **Testy**: 34 unit testy (xUnit, .NET 11).
 
 ### Thread-safety
 
@@ -61,4 +61,4 @@ dotnet run --project samples/EidosLoom.Sample     # demo: podglądy poziomów + 
 
 ---
 
-*Repo: `dark-eternity/eidos-loom` (Forgejo, https://git.home.internal/dark-eternity/eidos-loom). Cel: .NET 10 (LTS).*
+*Repo: `dark-eternity/eidos-loom` (Forgejo, https://git.home.internal/dark-eternity/eidos-loom). Cel: .NET 11 (STS; powrót do .NET 10 LTS = zmiana TFM w 3 plikach csproj).*
