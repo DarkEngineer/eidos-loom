@@ -3,10 +3,20 @@ using EidosLoom.Engine.Buffers;
 using EidosLoom.Engine.Core;
 using EidosLoom.Engine.Model;
 using EidosLoom.Engine.Scheduling;
+using EidosLoom.Model;
 
 // Eidos Loom — reference NCM generation simulation (Phase 1, no model weights).
 // The config miniaturizes the public weights' hierarchy (hazyresearch/ncm-checkpoints,
 // TinyStories: K=12, l=[1,8,16,...,128], |V_k|=4096, d=384, L=128, BPE 8192).
+//
+// `--ncm [dir]` switches to the REAL engine: pure-managed transcribed NCM backends
+// on the sudoku/easy checkpoint (~162 MB, dev-time converted; tools/convert_weights.py).
+
+if (args.Contains("--ncm"))
+{
+    await RunNcmDemoAsync(args);
+    return;
+}
 
 var config = NcmModelConfig.Create(
     levelCount: 4,
@@ -107,3 +117,80 @@ for (int i = 0; i < batchResults.Count; i++)
 Console.WriteLine($"Pool: rents={statePool.TotalRents}, allocations={statePool.AllocatedBuffers}, active={statePool.ActiveBuffers} (all returned)");
 
 static string Truncate(string value, int max) => value.Length <= max ? value : value[..max] + "...";
+
+static async Task RunNcmDemoAsync(string[] args)
+{
+    string? dirArg = args.Skip(1).FirstOrDefault(a => !a.StartsWith("--"));
+    string dir = dirArg
+        ?? Environment.GetEnvironmentVariable("EIDOSLOOM_NCM_DIR")
+        ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".hermes", "models", "ncm", "sudoku-easy");
+
+    string tokenizerPath = Path.Combine(dir, "tokenizer.safetensors");
+    string generatorPath = Path.Combine(dir, "generator.safetensors");
+    if (!File.Exists(tokenizerPath) || !File.Exists(generatorPath))
+    {
+        Console.WriteLine($"NCM weights not found under '{dir}'.");
+        Console.WriteLine("Pass a directory, set EIDOSLOOM_NCM_DIR, or convert with tools/convert_weights.py.");
+        return;
+    }
+
+    Console.WriteLine("=== Eidos Loom — real NCM engine (sudoku/easy, pure-managed, zero runtime deps) ===");
+    Console.WriteLine($"Weights: {dir}");
+    Console.WriteLine();
+
+    NcmWeights weights = NcmWeights.Load(tokenizerPath, generatorPath);
+    NextConceptTransformer model = new(weights);
+
+    // Shared instances — thread-safe for many parallel sessions (chunk E adapters).
+    var engine = new LevelwiseGenerator(
+        weights.ToModelConfig(),
+        new ManagedConceptGenerator(model),
+        new ManagedResidualReconstruction(model),
+        new ManagedTextDecoder(new NcmDecoder(weights)));
+
+    // Validation prefix for sudoku/easy (BOS ... BOS) — mirrors
+    // tests/EidosLoom.Tests/Fixtures/reference/reference_meta.json prefix_ids.
+    int[] prefix =
+    [
+        11, 0, 8, 0, 0, 2, 1, 0, 4, 6, 10, 5, 7, 0, 3, 9, 6, 0, 0, 8,
+        10, 0, 2, 6, 0, 5, 0, 7, 0, 0, 10, 0, 0, 2, 6, 0, 9, 0, 0, 1,
+        10, 0, 1, 8, 0, 4, 7, 9, 0, 2, 10, 4, 0, 9, 0, 8, 0, 3, 0, 0,
+        10, 0, 9, 0, 4, 0, 0, 2, 0, 0, 10, 0, 0, 0, 2, 7, 0, 0, 9, 0,
+        10, 0, 4, 0, 9, 6, 3, 0, 0, 7, 11,
+    ];
+
+    var request = new GenerationRequest
+    {
+        TargetLength = weights.ContextLength,
+        PromptTokenIds = prefix,
+        Options = new GenerationOptions { EmitPreviews = true },
+    };
+
+    Console.WriteLine($"Config: K={weights.NumLevels}, l=[{string.Join(", ", weights.Levels)}], L={weights.ContextLength}, d={weights.EmbedDimLatent}");
+    Console.WriteLine();
+    Console.WriteLine("--- Streaming session (level previews from partial reconstructions) ---");
+
+    await foreach (var e in engine.StreamAsync(request))
+    {
+        switch (e)
+        {
+            case LevelDraftEvent { Draft.Preview: not null } draftEvent:
+                Console.WriteLine($"[level {draftEvent.Draft.Level}/{weights.NumLevels}] codes={draftEvent.Draft.Length}, t={draftEvent.Draft.Elapsed.TotalMilliseconds,8:F1} ms");
+                Console.WriteLine($"  preview: {draftEvent.Draft.Preview}");
+                break;
+            case GenerationCompletedEvent completed:
+                Console.WriteLine();
+                Console.WriteLine("--- Stats (real inference) ---");
+                Console.WriteLine($"NFE (generator calls): {completed.Stats.GeneratorCalls}");
+                Console.WriteLine($"TTFC (time to first level): {completed.Stats.TimeToFirstLevel.TotalMilliseconds:F1} ms");
+                Console.WriteLine($"Total time: {completed.Stats.Total.TotalMilliseconds:F1} ms");
+                Console.WriteLine($"Breakdown: generator {completed.Stats.GeneratorMs:F1} ms | reconstruction {completed.Stats.ReconstructionMs:F1} ms | decoder {completed.Stats.DecoderMs:F1} ms");
+                Console.WriteLine();
+                Console.WriteLine("--- Final grid ---");
+                Console.WriteLine(completed.Text.Text);
+                break;
+        }
+    }
+}
