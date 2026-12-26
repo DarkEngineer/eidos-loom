@@ -1,0 +1,248 @@
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace EidosLoom.Gpu;
+
+/// <summary>
+/// A bound CUDA compute context (chunk G): device memory, PTX module loading, and kernel
+/// launches re-bind the context per call (cuCtxSetCurrent), so many concurrent sessions
+/// can share one context safely. ROCm compute offload is intentionally not created here
+/// yet — kernel compilation needs a user-installed toolchain (ROCm: hipRTC) that no
+/// testable machine has so far; TryCreate reports that plainly instead.
+/// </summary>
+public sealed class GpuComputeContext : IDisposable
+{
+    private readonly CudaDriverApi.ComputeFunctions _api;
+    private readonly UIntPtr _context;
+    private readonly Lazy<UIntPtr> _sgemmFunction;
+    private bool _disposed;
+
+    /// <summary>Vendor of the runtime backing this context.</summary>
+    public GpuVendor Vendor { get; } = GpuVendor.Cuda;
+
+    /// <summary>Descriptor of the device the context is bound to.</summary>
+    public GpuDeviceDescriptor Device { get; }
+
+    /// <summary>Zero-based device index within the runtime.</summary>
+    public int DeviceIndex { get; }
+
+    internal CudaDriverApi.ComputeFunctions Api => _api;
+
+    private GpuComputeContext(CudaDriverApi.ComputeFunctions api, UIntPtr context, GpuDeviceDescriptor device, int deviceIndex)
+    {
+        _api = api;
+        _context = context;
+        Device = device;
+        DeviceIndex = deviceIndex;
+        _sgemmFunction = new Lazy<UIntPtr>(LoadSgemmFunction, LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    /// <summary>
+    /// Creates a context on the preferred runtime's device, or returns null with a
+    /// human-readable reason. Never throws — the detection contract carries over.
+    /// </summary>
+    public static GpuComputeContext? TryCreate(out string? reason, int deviceIndex = 0)
+    {
+        reason = null;
+        IGpuRuntime? runtime = GpuDetector.PreferredRuntime;
+        if (runtime is null)
+        {
+            reason = "no GPU runtime detected — the CPU backend (G1) stays in charge";
+            return null;
+        }
+
+        if (runtime.Vendor != GpuVendor.Cuda)
+        {
+            reason = $"{runtime.Vendor} compute offload is pending — kernel compilation needs a user-installed toolchain (ROCm: hipRTC) that no testable machine has yet; ROCm stays detection-only for now";
+            return null;
+        }
+
+        if (!CudaDriverApi.TryResolve(out CudaDriverApi.ComputeFunctions api, out string apiReason))
+        {
+            reason = apiReason;
+            return null;
+        }
+
+        if (deviceIndex < 0 || deviceIndex >= runtime.DeviceCount)
+        {
+            reason = $"device index {deviceIndex} out of range (the runtime reports {runtime.DeviceCount} device(s))";
+            return null;
+        }
+
+        GpuDeviceDescriptor? device = runtime.GetDescriptor(deviceIndex);
+        if (device is null)
+        {
+            reason = $"device {deviceIndex} could not be probed";
+            return null;
+        }
+
+        try
+        {
+            int status = api.CtxCreate(out UIntPtr context, 0, deviceIndex);
+            if (status != 0)
+            {
+                reason = $"cuCtxCreate failed ({DescribeError(api, status)})";
+                return null;
+            }
+
+            return new GpuComputeContext(api, context, device, deviceIndex);
+        }
+        catch (Exception ex)
+        {
+            reason = $"context creation failed: {ex.Message}";
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Binds this context to the calling thread. Every operation does this first —
+    /// cheap, and it makes a shared context safe across concurrent sessions.
+    /// </summary>
+    public void Bind()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int status = _api.CtxSetCurrent(_context);
+        if (status != 0)
+        {
+            throw new InvalidOperationException($"cuCtxSetCurrent failed ({DescribeError(_api, status)})");
+        }
+    }
+
+    /// <summary>Blocks until all prior work on this context has completed.</summary>
+    public void Synchronize()
+    {
+        Bind();
+        int status = _api.CtxSynchronize();
+        if (status != 0)
+        {
+            throw new InvalidOperationException($"cuCtxSynchronize failed ({DescribeError(_api, status)})");
+        }
+    }
+
+    internal UIntPtr SgemmFunction => _sgemmFunction.Value;
+
+    private UIntPtr LoadSgemmFunction()
+    {
+        Bind();
+
+        // PTX is source text: the driver JIT-compiles it for the actual GPU at load time.
+        byte[] image = Encoding.ASCII.GetBytes(PtxSources.SgemmF32Nn + "\0");
+        GCHandle pinnedImage = GCHandle.Alloc(image, GCHandleType.Pinned);
+
+        // When the driver's PTX compiler rejects the source, its exact complaint lands in
+        // these logs instead of an opaque error code. CU_JIT_* constants grounded against
+        // the official CUDA driver API documentation (TYPES group): INFO_LOG_BUFFER = 3,
+        // INFO_LOG_BUFFER_SIZE_BYTES = 4, ERROR_LOG_BUFFER = 5, ERROR_LOG_BUFFER_SIZE_BYTES = 6.
+        const int LogSize = 4096;
+        byte[] infoLog = new byte[LogSize];
+        byte[] errorLog = new byte[LogSize];
+        GCHandle pinnedInfo = GCHandle.Alloc(infoLog, GCHandleType.Pinned);
+        GCHandle pinnedError = GCHandle.Alloc(errorLog, GCHandleType.Pinned);
+
+        try
+        {
+            unsafe
+            {
+                Span<uint> options = stackalloc uint[4];
+                options[0] = 3;
+                options[1] = 4;
+                options[2] = 5;
+                options[3] = 6;
+
+                Span<uint> sizes = stackalloc uint[1];
+                sizes[0] = LogSize;
+
+                Span<nint> values = stackalloc nint[4];
+                fixed (uint* optionsPin = options)
+                fixed (uint* sizesPin = sizes)
+                fixed (nint* valuesPin = values)
+                {
+                    values[0] = pinnedInfo.AddrOfPinnedObject();
+                    values[1] = (IntPtr)sizesPin;
+                    values[2] = pinnedError.AddrOfPinnedObject();
+                    values[3] = (IntPtr)sizesPin;
+
+                    int status = _api.ModuleLoadDataEx(
+                        out UIntPtr module,
+                        pinnedImage.AddrOfPinnedObject(),
+                        4,
+                        (IntPtr)optionsPin,
+                        (IntPtr)valuesPin);
+                    if (status != 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"cuModuleLoadDataEx failed ({DescribeError(_api, status)}). " +
+                            $"JIT error log: {ReadLog(errorLog)}. JIT info log: {ReadLog(infoLog)}");
+                    }
+
+                    byte[] name = Encoding.ASCII.GetBytes("sgemm_f32_nn\0");
+                    GCHandle pinnedName = GCHandle.Alloc(name, GCHandleType.Pinned);
+                    try
+                    {
+                        status = _api.ModuleGetFunction(out UIntPtr function, module, pinnedName.AddrOfPinnedObject());
+                        if (status != 0)
+                        {
+                            throw new InvalidOperationException($"cuModuleGetFunction failed ({DescribeError(_api, status)})");
+                        }
+
+                        return function;
+                    }
+                    finally
+                    {
+                        pinnedName.Free();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            pinnedError.Free();
+            pinnedInfo.Free();
+            pinnedImage.Free();
+        }
+    }
+
+    private static string ReadLog(byte[] buffer)
+    {
+        int end = Array.IndexOf(buffer, (byte)0);
+        string text = end >= 0 ? Encoding.ASCII.GetString(buffer, 0, end) : Encoding.ASCII.GetString(buffer);
+        return string.IsNullOrWhiteSpace(text) ? "(empty)" : text.Trim();
+    }
+
+    internal static string DescribeError(CudaDriverApi.ComputeFunctions api, int status)
+    {
+        if (api.GetErrorString is { } getErrorString && getErrorString(status, out IntPtr message) == 0)
+        {
+            string? text = Marshal.PtrToStringAnsi(message);
+            if (!string.IsNullOrEmpty(text))
+            {
+                return text;
+            }
+        }
+
+        return $"CUresult {status}";
+    }
+
+    /// <summary>Releases the context (best effort; teardown must not crash shutdown).</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            _api.CtxSetCurrent(_context);
+            _api.CtxDestroy?.Invoke(_context);
+        }
+        catch (Exception)
+        {
+            // Best-effort teardown.
+        }
+        finally
+        {
+            _disposed = true;
+        }
+    }
+}
