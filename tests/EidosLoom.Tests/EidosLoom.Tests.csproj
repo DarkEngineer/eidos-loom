@@ -24,4 +24,8 @@
     <ProjectReference Include="..\..\src\EidosLoom.Model\EidosLoom.Model.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="Fixtures\reference\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
