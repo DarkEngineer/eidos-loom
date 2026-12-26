@@ -1,0 +1,146 @@
+using EidosLoom.Gpu;
+
+namespace EidosLoom.Tests;
+
+/// <summary>
+/// Chunk G — GPU compute offload (G2-kernels phase 1): device context, buffer memory, and
+/// the PTX SGEMM kernel on the CUDA driver API. Every fact is gated: with a GPU present it
+/// validates against an independent CPU reference; without one it asserts the graceful
+/// degradation contract (never throws, human-readable reason). Runs meaningfully on both
+/// the GPU-less dev host and a CUDA machine — no silent skips.
+/// </summary>
+public class GpuKernelTests
+{
+    [Fact]
+    public void GpuComputeContext_TryCreate_NeverThrows_ReasonWhenUnavailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+        }
+        else
+        {
+            Assert.Equal(GpuVendor.Cuda, context.Vendor);
+            Assert.False(string.IsNullOrWhiteSpace(context.Device.Name));
+            context.Dispose();
+        }
+    }
+
+    [Fact]
+    public void SgemmF32Nn_MatchesCpuReference_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            const int m = 48;
+            const int n = 40;
+            const int k = 56; // deliberately non-square: catches row/col index bugs
+
+            float[] a = DeterministicMatrix(m * k, seed: 1);
+            float[] b = DeterministicMatrix(k * n, seed: 2);
+            float[] expected = NaiveSgemm(a, b, m, n, k);
+
+            using GpuBuffer deviceA = GpuBuffer.Allocate(context, m * k);
+            using GpuBuffer deviceB = GpuBuffer.Allocate(context, k * n);
+            using GpuBuffer deviceC = GpuBuffer.Allocate(context, m * n);
+            deviceA.UploadFrom(a);
+            deviceB.UploadFrom(b);
+
+            GpuKernels.SgemmF32Nn(context, deviceA, deviceB, deviceC, m, n, k);
+            context.Synchronize();
+
+            float[] actual = new float[m * n];
+            deviceC.DownloadTo(actual);
+
+            double maxDiff = 0;
+            bool anyNonZero = false;
+            for (int i = 0; i < actual.Length; i++)
+            {
+                maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+                anyNonZero |= actual[i] != 0f;
+            }
+
+            Assert.True(anyNonZero, "kernel produced an all-zero output — it did not run");
+            Assert.True(maxDiff < 1.0e-2, $"sgemm max abs diff {maxDiff:E2} exceeds 1e-2");
+        }
+    }
+
+    [Fact]
+    public void SgemmF32Nn_ConcurrentCalls_ShareContext_Deterministically()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            const int size = 32;
+            float[] a = DeterministicMatrix(size * size, seed: 7);
+            float[] b = DeterministicMatrix(size * size, seed: 9);
+            float[] expected = NaiveSgemm(a, b, size, size, size);
+
+            Parallel.For(0, 4, _ =>
+            {
+                using GpuBuffer deviceA = GpuBuffer.Allocate(context, size * size);
+                using GpuBuffer deviceB = GpuBuffer.Allocate(context, size * size);
+                using GpuBuffer deviceC = GpuBuffer.Allocate(context, size * size);
+                deviceA.UploadFrom(a);
+                deviceB.UploadFrom(b);
+
+                GpuKernels.SgemmF32Nn(context, deviceA, deviceB, deviceC, size, size, size);
+                context.Synchronize();
+
+                float[] actual = new float[size * size];
+                deviceC.DownloadTo(actual);
+                for (int i = 0; i < actual.Length; i++)
+                {
+                    Assert.True(Math.Abs(actual[i] - expected[i]) < 1.0e-2, "concurrent sgemm diverged from the CPU reference");
+                }
+            });
+        }
+    }
+
+    private static float[] DeterministicMatrix(int count, uint seed)
+    {
+        float[] matrix = new float[count];
+        uint state = seed;
+        for (int i = 0; i < count; i++)
+        {
+            state = state * 1664525 + 1013904223;
+            matrix[i] = ((state >> 8) & 0xFFFFFF) / 16777216.0f;
+        }
+
+        return matrix;
+    }
+
+    /// <summary>Independent naive oracle (row-major): C = A·B.</summary>
+    private static float[] NaiveSgemm(ReadOnlySpan<float> a, ReadOnlySpan<float> b, int m, int n, int k)
+    {
+        float[] c = new float[m * n];
+        for (int row = 0; row < m; row++)
+        {
+            for (int col = 0; col < n; col++)
+            {
+                float acc = 0f;
+                for (int t = 0; t < k; t++)
+                {
+                    acc += a[row * k + t] * b[t * n + col];
+                }
+
+                c[row * n + col] = acc;
+            }
+        }
+
+        return c;
+    }
+}
