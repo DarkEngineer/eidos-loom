@@ -1,13 +1,41 @@
+using System.Numerics;
+
 namespace EidosLoom.Backends.Managed.Tensors;
 
 /// <summary>
 /// Dense linear-algebra kernels for the pure-managed NCM backend.
-/// All tensors are row-major fp32 spans with explicit shapes. Correctness-first
-/// scalar loops — the SIMD pass (Vector&lt;T&gt; / TensorPrimitives) lands with the
-/// G1 performance work and must not change these signatures.
+/// All tensors are row-major fp32 spans with explicit shapes. Dot products use
+/// System.Numerics.Vector FMA lanes (TensorPrimitives is absent from this BCL
+/// lineage); signatures are frozen — the wider G1 performance pass covers the
+/// remaining kernels (norm/conv/resample/rope).
 /// </summary>
 public static class DenseOps
 {
+    /// <summary>Dot product of equal-length spans: SIMD FMA lanes + scalar tail.</summary>
+    private static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
+    {
+        Vector<float> acc = Vector<float>.Zero;
+        int i = 0;
+        int lanes = Vector<float>.Count;
+        for (; i + lanes <= a.Length; i += lanes)
+        {
+            acc = Vector.FusedMultiplyAdd(new Vector<float>(a.Slice(i)), new Vector<float>(b.Slice(i)), acc);
+        }
+
+        float sum = 0f;
+        for (int t = 0; t < lanes; t++)
+        {
+            sum += acc[t];
+        }
+
+        for (; i < a.Length; i++)
+        {
+            sum += a[i] * b[i];
+        }
+
+        return sum;
+    }
+
     /// <summary>
     /// y (m,n) = x (m,k) @ w(n,k)^T + bias(n). <paramref name="w"/> uses the torch
     /// nn.Linear layout (out_features, in_features), row-major. An empty
@@ -20,12 +48,8 @@ public static class DenseOps
             ReadOnlySpan<float> xi = x.Slice(i * k, k);
             for (int j = 0; j < n; j++)
             {
-                ReadOnlySpan<float> wj = w.Slice(j * k, k);
                 float acc = bias.IsEmpty ? 0f : bias[j];
-                for (int t = 0; t < k; t++)
-                {
-                    acc += xi[t] * wj[t];
-                }
+                acc += Dot(xi, w.Slice(j * k, k));
                 y[i * n + j] = acc;
             }
         }
@@ -34,16 +58,23 @@ public static class DenseOps
     /// <summary>c (m,n) = a (m,k) @ b (k,n); <paramref name="b"/> is row-major (k rows of n).</summary>
     public static void MatMul(ReadOnlySpan<float> a, int m, int k, ReadOnlySpan<float> b, int n, Span<float> c)
     {
-        for (int i = 0; i < m; i++)
+        // Transpose b into (n,k) so every inner product is a contiguous dot.
+        Span<float> bt = k * n <= 8192 ? stackalloc float[k * n] : new float[k * n];
+        for (int t = 0; t < k; t++)
         {
+            ReadOnlySpan<float> brow = b.Slice(t * n, n);
             for (int j = 0; j < n; j++)
             {
-                float acc = 0f;
-                for (int t = 0; t < k; t++)
-                {
-                    acc += a[i * k + t] * b[t * n + j];
-                }
-                c[i * n + j] = acc;
+                bt[j * k + t] = brow[j];
+            }
+        }
+
+        for (int i = 0; i < m; i++)
+        {
+            ReadOnlySpan<float> ai = a.Slice(i * k, k);
+            for (int j = 0; j < n; j++)
+            {
+                c[i * n + j] = Dot(ai, bt.Slice(j * k, k));
             }
         }
     }
@@ -59,13 +90,7 @@ public static class DenseOps
             ReadOnlySpan<float> ai = a.Slice(i * k, k);
             for (int j = 0; j < n; j++)
             {
-                ReadOnlySpan<float> bj = b.Slice(j * k, k);
-                float acc = 0f;
-                for (int t = 0; t < k; t++)
-                {
-                    acc += ai[t] * bj[t];
-                }
-                c[i * n + j] = acc;
+                c[i * n + j] = Dot(ai, b.Slice(j * k, k));
             }
         }
     }
