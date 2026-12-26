@@ -18,6 +18,13 @@ public sealed class NcmGenerationResult
 }
 
 /// <summary>
+/// Result of one per-level decode (chunk E): greedy codes plus the soft
+/// codebook expectation (softmax(logits / softTemperature) @ E_level) that
+/// the residual reconstruction consumes.
+/// </summary>
+public sealed record NcmLevelDecode(int[] Codes, float[] SoftEmbedding);
+
+/// <summary>
 /// Pure-managed transcription of the reference generation path (HazyResearch/ncm
 /// models/next_concept.py + models/quant.py) for the sudoku-easy checkpoint:
 /// stateless per-level decode, soft decisions, greedy codes. Mirrors the torch
@@ -46,7 +53,7 @@ public sealed class NextConceptTransformer
     private readonly int[] _ropePos;
 
     // Cached weights — read-only float[]/long[] views over the loaded tensors.
-    private readonly float[] _wtew, _wteb, _wle, _lnfw, _lnfb, _l0q, _upW, _encWte;
+    private readonly float[] _wtew, _wteb, _wle, _lnfw, _lnfb, _l0q, _upW, _upB, _encWte;
     private readonly long[] _lvl;
     private readonly float[][] _headW, _headB, _embW, _phiW, _phiB;
     private readonly float[][] _ln1w, _ln1b, _ln2w, _ln2b, _qkvW, _qkvB, _qnW, _knW,
@@ -79,6 +86,7 @@ public sealed class NextConceptTransformer
         _l0q = w.Arr("l0_queries");
         _lvl = w.I64Arr("lvl_1L");
         _upW = w.Arr("vq.learned_up_l1.0.weight");
+        _upB = w.Arr("vq.learned_up_l1.0.bias");
         _encWte = w.Arr("encoder.wte.weight");
 
         _headW = new float[_nLevels][];
@@ -194,15 +202,15 @@ public sealed class NextConceptTransformer
             float[] up = new float[_l * _c];
             if (li == 0)
             {
-                // learned level-0 upsampler: ConvTranspose1d k=stride=89, no bias
-                ConvOps.ConvTranspose1dStrided(soft, 1, _c, _upW, _l, [], _c, up);
+                // learned level-0 upsampler: ConvTranspose1d k=stride=89 with learned bias
+                ConvOps.ConvTranspose1dStrided(soft, 1, _c, _upW, _l, _upB, _c, up);
             }
             else
             {
                 ResampleOps.InterpolateLinear(soft, _levels[li], _l, _c, up);
             }
 
-            ApplyPhi(up, _l, li, s);
+            ApplyPhi(up, _l, _phiLevel[li], s.PhiConv);
             for (int i = 0; i < up.Length; i++)
             {
                 zHat[i] += up[i];
@@ -241,7 +249,7 @@ public sealed class NextConceptTransformer
         }
 
         // ---- final latent: Phi on the last level's soft embedding (no upsample) ----
-        ApplyPhi(soft, _l, _nLevels - 1, s);
+        ApplyPhi(soft, _l, _phiLevel[_nLevels - 1], s.PhiConv);
         for (int i = 0; i < soft.Length; i++)
         {
             zHat[i] += soft[i];
@@ -271,6 +279,170 @@ public sealed class NextConceptTransformer
             PerLevelLogits = perLevelLogits,
             Zhats = zhats,
         };
+    }
+
+    /// <summary>
+    /// Prefix embedding (PrefixLen × EmbedDimGenerator) for a raw-token prefix:
+    /// the encoder.wte lookup + transformer.wte projection every level decode
+    /// attends over (the prefix-LM pattern, paper §3.4). Recomputed per call —
+    /// cheap (~12 MFLOP) and keeps callers stateless.
+    /// </summary>
+    public float[] EmbedPrefix(ReadOnlySpan<int> prefixIds)
+    {
+        if (prefixIds.Length != _p)
+        {
+            throw new ArgumentException($"prefix must hold {_p} token ids", nameof(prefixIds));
+        }
+
+        float[] zPrefix = new float[_p * _c];
+        float[] prefixEmb = new float[_p * _g];
+        DenseOps.Embedding(_encWte, _inVocab, _c, prefixIds, zPrefix);
+        DenseOps.Linear(zPrefix, _p, _c, _wtew, _g, _wteb, prefixEmb);
+        return prefixEmb;
+    }
+
+    /// <summary>
+    /// Decodes one level statelessly — the same computation Generate performs
+    /// per level, exposed per call for engine adapters (IConceptGenerator).
+    /// Level 0 decodes from the learned query token (cumulativeLatent must be
+    /// empty); level li >= 1 derives its input from the cumulative latent
+    /// z_hat (area resize -> wte projection + per-position level embedding).
+    /// Returns greedy codes plus the soft codebook expectation the residual
+    /// reconstruction consumes (soft decisions, as the reference config uses).
+    /// </summary>
+    public NcmLevelDecode DecodeLevel(
+        ReadOnlySpan<float> prefixEmbedding,
+        ReadOnlySpan<float> cumulativeLatent,
+        int levelIndex)
+    {
+        if (prefixEmbedding.Length != _p * _g)
+        {
+            throw new ArgumentException(
+                $"prefix embedding must hold {_p}x{_g} values, got {prefixEmbedding.Length}",
+                nameof(prefixEmbedding));
+        }
+
+        if (levelIndex < 0 || levelIndex >= _nLevels)
+        {
+            throw new ArgumentOutOfRangeException(nameof(levelIndex), $"level {levelIndex} outside [0,{_nLevels})");
+        }
+
+        int len = _levels[levelIndex];
+        float[] levelEmb;
+        if (levelIndex == 0)
+        {
+            if (!cumulativeLatent.IsEmpty)
+            {
+                throw new ArgumentException(
+                    "level 0 decodes from the learned query token; cumulativeLatent must be empty",
+                    nameof(cumulativeLatent));
+            }
+
+            levelEmb = new float[_g];
+            DenseOps.Linear(_l0q, 1, _c, _wtew, _g, _wteb, levelEmb);
+            AddLevelEmbeddingRow(levelEmb, (int)_lvl[0]);
+        }
+        else
+        {
+            if (cumulativeLatent.Length != _l * _c)
+            {
+                throw new ArgumentException(
+                    $"cumulative latent must hold {_l}x{_c} values, got {cumulativeLatent.Length}",
+                    nameof(cumulativeLatent));
+            }
+
+            float[] x = new float[len * _c];
+            ResampleOps.InterpolateArea(cumulativeLatent, _l, len, _c, x);
+            levelEmb = new float[len * _g];
+            DenseOps.Linear(x, len, _c, _wtew, _g, _wteb, levelEmb);
+
+            int levelAcum = 0;
+            for (int k = 0; k < levelIndex; k++)
+            {
+                levelAcum += _levels[k];
+            }
+
+            for (int r = 0; r < len; r++)
+            {
+                AddLevelEmbeddingRow(levelEmb.AsSpan(r * _g, _g), (int)_lvl[levelAcum + r]);
+            }
+        }
+
+        Scratch s = new(_p + _l, _g, _hd, _m, _l, _c);
+        int t = _p + len;
+        AssembleSequence(s.H, prefixEmbedding, levelEmb);
+        BuildLevelRope(s, t, len);
+        RunBlocks(s.H, t, s);
+        NormOps.LayerNorm(s.H, s.HLn, t, _g, _lnfw, _lnfb, NormEps);
+
+        float[] logits = new float[len * _cb];
+        DenseOps.Linear(s.HLn.AsSpan(_p * _g), len, _g, _headW[levelIndex], _cb, _headB[levelIndex], logits);
+        int[] codes = new int[len];
+        DenseOps.ArgMaxRows(logits, len, _cb, codes);
+        float[] soft = SoftEmbedding(logits, len, levelIndex);
+        return new NcmLevelDecode(codes, soft);
+    }
+
+    /// <summary>
+    /// R_k (paper eq. 8) for the reference VQ path: upsample one level's soft
+    /// codebook expectation to the full context — learned ConvTranspose for
+    /// level 0, linear interpolation otherwise; the final level (whose length
+    /// already equals the context) skips upsampling — then Phi-blend it via
+    /// the quant.PhiNonShared level map. The reconstruction adapter adds the
+    /// result into z^(k-1).
+    /// </summary>
+    public float[] PrepareResidual(ReadOnlySpan<float> softEmbedding, int levelIndex)
+    {
+        if (levelIndex < 0 || levelIndex >= _nLevels)
+        {
+            throw new ArgumentOutOfRangeException(nameof(levelIndex), $"level {levelIndex} outside [0,{_nLevels})");
+        }
+
+        int len = _levels[levelIndex];
+        if (softEmbedding.Length != len * _c)
+        {
+            throw new ArgumentException(
+                $"soft embedding must hold {len}x{_c} values, got {softEmbedding.Length}",
+                nameof(softEmbedding));
+        }
+
+        float[] up;
+        if (len == _l)
+        {
+            up = softEmbedding.ToArray();
+        }
+        else if (levelIndex == 0)
+        {
+            up = new float[_l * _c];
+            ConvOps.ConvTranspose1dStrided(softEmbedding, 1, _c, _upW, _l, _upB, _c, up);
+        }
+        else
+        {
+            up = new float[_l * _c];
+            ResampleOps.InterpolateLinear(softEmbedding, len, _l, _c, up);
+        }
+
+        ApplyPhi(up, _l, _phiLevel[levelIndex], new float[_l * _c]);
+        return up;
+    }
+
+    /// <summary>
+    /// Hard codebook expectation: rows E_level[codes] — the fallback when a
+    /// generator does not provide soft decisions (the reference config uses
+    /// soft decisions at temperature 4).
+    /// </summary>
+    public float[] HardExpectations(int levelIndex, ReadOnlySpan<int> codes)
+    {
+        if (levelIndex < 0 || levelIndex >= _nLevels)
+        {
+            throw new ArgumentOutOfRangeException(nameof(levelIndex), $"level {levelIndex} outside [0,{_nLevels})");
+        }
+
+        float[] table = _embW[levelIndex];
+        int vocab = table.Length / _c;
+        float[] expectation = new float[codes.Length * _c];
+        DenseOps.Embedding(table, vocab, _c, codes, expectation);
+        return expectation;
     }
 
     private void RunBlocks(float[] h, int t, Scratch s)
@@ -355,13 +527,13 @@ public sealed class NextConceptTransformer
             s.Cos.AsSpan(0, t * _hd), s.Sin.AsSpan(0, t * _hd));
     }
 
-    private void ApplyPhi(float[] h, int len, int levelIdx, Scratch s)
+    private void ApplyPhi(float[] h, int len, int levelIdx, float[] conv)
     {
         // quant_resi Phi: (1-r)*h + r*Conv1dSame(h) with r = 0.5 (non-learnable).
-        ConvOps.Conv1dSame(h, len, _c, _phiW[levelIdx], _phiB[levelIdx], _c, s.PhiConv);
+        ConvOps.Conv1dSame(h, len, _c, _phiW[levelIdx], _phiB[levelIdx], _c, conv);
         for (int i = 0; i < len * _c; i++)
         {
-            h[i] = h[i] * (1f - PhiRatio) + s.PhiConv[i] * PhiRatio;
+            h[i] = h[i] * (1f - PhiRatio) + conv[i] * PhiRatio;
         }
     }
 
@@ -391,10 +563,10 @@ public sealed class NextConceptTransformer
         }
     }
 
-    private void AssembleSequence(float[] h, float[] prefixEmb, float[] levelEmb)
+    private void AssembleSequence(float[] h, ReadOnlySpan<float> prefixEmb, ReadOnlySpan<float> levelEmb)
     {
-        prefixEmb.CopyTo(h, 0);
-        levelEmb.CopyTo(h, _p * _g);
+        prefixEmb.CopyTo(h);
+        levelEmb.CopyTo(h.AsSpan(_p * _g));
     }
 
     private static float[][] Reshape(float[] data, int rows, int cols)

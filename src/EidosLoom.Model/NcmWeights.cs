@@ -226,6 +226,7 @@ public sealed class NcmWeights
         RequireShape("encoder.wte.weight", InVocab, c);
         RequireShape("encoder.wpe.weight", l, c);
         RequireShape("vq.learned_up_l1.0.weight", c, c, l);
+        RequireShape("vq.learned_up_l1.0.bias", c);
 
         for (int level = 0; level < k; level++)
         {

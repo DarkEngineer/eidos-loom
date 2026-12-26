@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\EidosLoom.Backends.Managed\EidosLoom.Backends.Managed.csproj" />
+    <ProjectReference Include="..\EidosLoom.Engine\EidosLoom.Engine.csproj" />
   </ItemGroup>
 
 </Project>
