@@ -261,7 +261,22 @@ static int RunGpuSelfTest(string[] args)
 
         float[] a = DeterministicMatrix(size * size, seed: 0x5EED1);
         float[] b = DeterministicMatrix(size * size, seed: 0xBEEF2);
-        float[] expected = NaiveSgemm(a, b, size, size, size);
+
+        // Parallel row oracle: deterministic per element, keeps large sizes quick.
+        float[] expected = new float[size * size];
+        System.Threading.Tasks.Parallel.For(0, size, row =>
+        {
+            for (int col = 0; col < size; col++)
+            {
+                float acc = 0f;
+                for (int t = 0; t < size; t++)
+                {
+                    acc += a[row * size + t] * b[t * size + col];
+                }
+
+                expected[row * size + col] = acc;
+            }
+        });
 
         using GpuBuffer deviceA = GpuBuffer.Allocate(context, size * size);
         using GpuBuffer deviceB = GpuBuffer.Allocate(context, size * size);
@@ -270,28 +285,41 @@ static int RunGpuSelfTest(string[] args)
         deviceA.UploadFrom(a);
         deviceB.UploadFrom(b);
 
-        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        // Warm-up launches absorb the one-time PTX JIT/module load so the timed runs
+        // measure launch + execute only.
         GpuKernels.SgemmF32Nn(context, deviceA, deviceB, deviceC, size, size, size);
+        GpuKernels.SgemmF32NnTiled(context, deviceA, deviceB, deviceC, size, size, size);
         context.Synchronize();
-        watch.Stop();
 
-        float[] actual = new float[size * size];
-        deviceC.DownloadTo(actual);
+        bool naivePass = BenchmarkKernel("naive", GpuKernels.SgemmF32Nn);
+        bool tiledPass = BenchmarkKernel("tiled", GpuKernels.SgemmF32NnTiled);
 
-        double maxDiff = 0;
-        for (int i = 0; i < actual.Length; i++)
-        {
-            maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
-        }
-
-        double seconds = Math.Max(watch.Elapsed.TotalSeconds, 1e-9);
-        double gflops = 2.0 * size * size * size / seconds / 1.0e9;
-        bool pass = maxDiff < 1.0e-2;
-
-        Console.WriteLine($"Max |GPU - CPU reference| = {maxDiff:E3}  (tolerance 1e-2)");
-        Console.WriteLine($"Launch+sync: {watch.Elapsed.TotalMilliseconds:F2} ms — {gflops:F1} GFLOP/s");
+        bool pass = naivePass && tiledPass;
         Console.WriteLine(pass ? "SELFTEST PASS — GPU SGEMM matches the CPU reference." : "SELFTEST FAIL — outputs diverge.");
         return pass ? 0 : 1;
+
+        bool BenchmarkKernel(string label, Action<GpuComputeContext, GpuBuffer, GpuBuffer, GpuBuffer, int, int, int> kernel)
+        {
+            System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+            kernel(context, deviceA, deviceB, deviceC, size, size, size);
+            context.Synchronize();
+            watch.Stop();
+
+            float[] actual = new float[size * size];
+            deviceC.DownloadTo(actual);
+
+            double maxDiff = 0;
+            for (int i = 0; i < actual.Length; i++)
+            {
+                maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+            }
+
+            double seconds = Math.Max(watch.Elapsed.TotalSeconds, 1e-9);
+            double gflops = 2.0 * size * size * size / seconds / 1.0e9;
+            bool kernelPass = maxDiff < 1.0e-2;
+            Console.WriteLine($"{label,-5}: max |GPU - CPU| = {maxDiff:E3} (tolerance 1e-2) — {watch.Elapsed.TotalMilliseconds,8:F2} ms, {gflops,8:F1} GFLOP/s — {(kernelPass ? "PASS" : "FAIL")}");
+            return kernelPass;
+        }
     }
 }
 
@@ -306,25 +334,4 @@ static float[] DeterministicMatrix(int count, uint seed)
     }
 
     return matrix;
-}
-
-/// <summary>Independent naive oracle (row-major): C = A·B.</summary>
-static float[] NaiveSgemm(ReadOnlySpan<float> a, ReadOnlySpan<float> b, int m, int n, int k)
-{
-    float[] c = new float[m * n];
-    for (int row = 0; row < m; row++)
-    {
-        for (int col = 0; col < n; col++)
-        {
-            float acc = 0f;
-            for (int t = 0; t < k; t++)
-            {
-                acc += a[row * k + t] * b[t * n + col];
-            }
-
-            c[row * n + col] = acc;
-        }
-    }
-
-    return c;
 }
