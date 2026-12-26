@@ -1047,8 +1047,8 @@ EXIT:
 
     // id = ids[i]  (int32, non-negative token id)
     ld.param.u64 %rd1, [paramIds];
-    mul.lo.u32 %r4, %r1, 4;
-    add.u64 %rd2, %rd1, %r4;
+    mul.wide.u32 %rd2, %r1, 4;
+    add.u64 %rd2, %rd1, %rd2;
     ld.global.u32 %r5, [%rd2];         // r5 = id
 
     // tableRowBase = id * dim ; outRowBase = i * dim
@@ -1064,13 +1064,13 @@ EXIT:
 EMB_LOOP:
     // val = table[id*dim + d]
     add.u32 %r8, %r6, %r2;
-    mul.lo.u32 %r9, %r8, 4;
-    add.u64 %rd5, %rd3, %r9;
+    mul.wide.u32 %rd5, %r8, 4;
+    add.u64 %rd5, %rd3, %rd5;
     ld.global.f32 %f1, [%rd5];
     // y[i*dim + d] = val
     add.u32 %r10, %r7, %r2;
-    mul.lo.u32 %r11, %r10, 4;
-    add.u64 %rd6, %rd4, %r11;
+    mul.wide.u32 %rd6, %r10, 4;
+    add.u64 %rd6, %rd4, %rd6;
     st.global.f32 [%rd6], %f1;
     // d += 256
     add.u32 %r2, %r2, 256;
@@ -1134,15 +1134,15 @@ EXIT:
 ROPE_LOOP:
     // pos = base + d ; byteoff = pos*4
     add.u32 %r6, %r5, %r2;
-    mul.lo.u32 %r7, %r6, 4;
+    mul.wide.u32 %rd6, %r6, 4;
     // x = x[base+d]
-    add.u64 %rd5, %rd1, %r7;
+    add.u64 %rd5, %rd1, %rd6;
     ld.global.f32 %f1, [%rd5];
     // cos = cos[base+d]
-    add.u64 %rd5, %rd2, %r7;
+    add.u64 %rd5, %rd2, %rd6;
     ld.global.f32 %f2, [%rd5];
     // sin = sin[base+d]
-    add.u64 %rd5, %rd3, %r7;
+    add.u64 %rd5, %rd3, %rd6;
     ld.global.f32 %f3, [%rd5];
 
     // partnerD = d < half ? d+half : d-half
@@ -1154,8 +1154,8 @@ ROPE_LOOP:
 
     // rot_raw = x[base + partnerD]
     add.u32 %r11, %r5, %r10;
-    mul.lo.u32 %r12, %r11, 4;
-    add.u64 %rd5, %rd1, %r12;
+    mul.wide.u32 %rd7, %r11, 4;
+    add.u64 %rd5, %rd1, %rd7;
     ld.global.f32 %f4, [%rd5];
 
     // rot = d<half ? -rot_raw : rot_raw
@@ -1168,7 +1168,7 @@ ROPE_LOOP:
     fma.rn.f32 %f8, %f6, %f3, %f7;
 
     // y[base+d] = y
-    add.u64 %rd5, %rd4, %r7;
+    add.u64 %rd5, %rd4, %rd6;
     st.global.f32 [%rd5], %f8;
 
     // d += 256
@@ -1307,8 +1307,8 @@ AM_REDUCE_SKIP:
     bra AM_END;
 AM_WRITE:
     ld.param.u64 %rd6, [paramOut];
-    mul.lo.u32 %r21, %r1, 4;
-    add.u64 %rd7, %rd6, %r21;
+    mul.wide.u32 %rd7, %r1, 4;
+    add.u64 %rd7, %rd6, %rd7;
     st.global.u32 [%rd7], %r20;
 AM_END:
     ret;
