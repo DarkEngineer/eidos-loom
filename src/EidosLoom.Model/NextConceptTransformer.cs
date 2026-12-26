@@ -1,0 +1,479 @@
+using EidosLoom.Backends.Managed.Tensors;
+
+namespace EidosLoom.Model;
+
+/// <summary>
+/// Output of one full greedy generation run: per-level logits and codes plus the
+/// final-latent trajectory (NumLevels × ContextLength × EmbedDimLatent, row-major).
+/// </summary>
+public sealed class NcmGenerationResult
+{
+    public required int[] FlatCodes { get; init; }
+    public required int[][] PerLevelCodes { get; init; }
+
+    /// <summary>[level][position][code] logits, codebook-width last.</summary>
+    public required float[][][] PerLevelLogits { get; init; }
+
+    public required float[] Zhats { get; init; }
+}
+
+/// <summary>
+/// Pure-managed transcription of the reference generation path (HazyResearch/ncm
+/// models/next_concept.py + models/quant.py) for the sudoku-easy checkpoint:
+/// stateless per-level decode, soft decisions, greedy codes. Mirrors the torch
+/// modules module-for-module — NextConceptTransformer.generate, _decode_level_logits,
+/// MultiscaleResidualVQ._up_to_full / _apply_quant_resi / get_next_autoregressive_input
+/// and _soft_code_embedding. The stateless math lives in
+/// EidosLoom.Backends.Managed.Tensors and is validated against torch fixtures.
+///
+/// Thread-safe: the instance holds read-only weights only; every Generate call
+/// allocates its own scratch, so concurrent sessions never share mutable state.
+/// </summary>
+public sealed class NextConceptTransformer
+{
+    // Checkpoint constants (sudoku-easy config.yaml / reference model defaults):
+    private const float RopeBase = 10000f;       // model.rope_base
+    private const float SoftTemperature = 4.0f;  // vq.soft_temperature (soft decisions)
+    private const float PhiRatio = 0.5f;         // vq.quant_resi.ratio (learnable_ratio: false)
+    private const float NormEps = 1e-6f;         // LayerNorm/RMSNorm eps (models/common.py)
+
+    private readonly NcmWeights _w;
+    private readonly int _p, _l, _c, _g, _hd, _nh, _nl, _m, _cb, _inVocab;
+    private readonly int[] _levels;
+    private readonly int _nLevels, _total;
+    private readonly float _attnScale;
+    private readonly int[] _phiLevel;
+    private readonly int[] _ropePos;
+
+    // Cached weights — read-only float[]/long[] views over the loaded tensors.
+    private readonly float[] _wtew, _wteb, _wle, _lnfw, _lnfb, _l0q, _upW, _encWte;
+    private readonly long[] _lvl;
+    private readonly float[][] _headW, _headB, _embW, _phiW, _phiB;
+    private readonly float[][] _ln1w, _ln1b, _ln2w, _ln2b, _qkvW, _qkvB, _qnW, _knW,
+                                _cpW, _cpB, _fcW, _fcB, _mpW, _mpB;
+
+    public NextConceptTransformer(NcmWeights w)
+    {
+        _w = w;
+        _p = w.PrefixLen;
+        _l = w.ContextLength;
+        _c = w.EmbedDimLatent;
+        _g = w.EmbedDimGenerator;
+        _hd = w.HeadDim;
+        _nh = w.NumHeads;
+        _nl = w.NumLayers;
+        _m = w.MlpHidden;
+        _inVocab = w.InVocab;
+        _levels = w.Levels;
+        _nLevels = _levels.Length;
+        _total = w.TargetPositions;
+        _cb = w.CodebookSize(0);
+        _attnScale = 1f / MathF.Sqrt(_hd);
+        _phiLevel = BuildPhiLevelMap(_nLevels);
+
+        _wtew = w.Arr("transformer.wte.weight");
+        _wteb = w.Arr("transformer.wte.bias");
+        _wle = w.Arr("transformer.wle.weight");
+        _lnfw = w.Arr("transformer.ln_f.weight");
+        _lnfb = w.Arr("transformer.ln_f.bias");
+        _l0q = w.Arr("l0_queries");
+        _lvl = w.I64Arr("lvl_1L");
+        _upW = w.Arr("vq.learned_up_l1.0.weight");
+        _encWte = w.Arr("encoder.wte.weight");
+
+        _headW = new float[_nLevels][];
+        _headB = new float[_nLevels][];
+        _embW = new float[_nLevels][];
+        _phiW = new float[_nLevels][];
+        _phiB = new float[_nLevels][];
+        for (int k = 0; k < _nLevels; k++)
+        {
+            _headW[k] = w.Arr($"lm_heads.{k}.weight");
+            _headB[k] = w.Arr($"lm_heads.{k}.bias");
+            _embW[k] = w.Arr($"vq.embeddings.{k}.weight");
+            _phiW[k] = w.Arr($"vq.quant_resi.{k}.weight");
+            _phiB[k] = w.Arr($"vq.quant_resi.{k}.bias");
+        }
+
+        _ln1w = new float[_nl][];
+        _ln1b = new float[_nl][];
+        _ln2w = new float[_nl][];
+        _ln2b = new float[_nl][];
+        _qkvW = new float[_nl][];
+        _qkvB = new float[_nl][];
+        _qnW = new float[_nl][];
+        _knW = new float[_nl][];
+        _cpW = new float[_nl][];
+        _cpB = new float[_nl][];
+        _fcW = new float[_nl][];
+        _fcB = new float[_nl][];
+        _mpW = new float[_nl][];
+        _mpB = new float[_nl][];
+        for (int b = 0; b < _nl; b++)
+        {
+            string pre = $"transformer.blocks.{b}.";
+            _ln1w[b] = w.Arr(pre + "ln_1.weight");
+            _ln1b[b] = w.Arr(pre + "ln_1.bias");
+            _ln2w[b] = w.Arr(pre + "ln_2.weight");
+            _ln2b[b] = w.Arr(pre + "ln_2.bias");
+            _qkvW[b] = w.Arr(pre + "attn.c_attn.weight");
+            _qkvB[b] = w.Arr(pre + "attn.c_attn.bias");
+            _qnW[b] = w.Arr(pre + "attn.q_norm.weight");
+            _knW[b] = w.Arr(pre + "attn.k_norm.weight");
+            _cpW[b] = w.Arr(pre + "attn.c_proj.weight");
+            _cpB[b] = w.Arr(pre + "attn.c_proj.bias");
+            _fcW[b] = w.Arr(pre + "mlp.c_fc.weight");
+            _fcB[b] = w.Arr(pre + "mlp.c_fc.bias");
+            _mpW[b] = w.Arr(pre + "mlp.c_proj.weight");
+            _mpB[b] = w.Arr(pre + "mlp.c_proj.bias");
+        }
+
+        // Prefix rope positions are fixed (0..p-1); level positions are per level.
+        _ropePos = new int[_p + _l];
+        for (int i = 0; i < _p; i++)
+        {
+            _ropePos[i] = i;
+        }
+    }
+
+    /// <summary>
+    /// Runs the full multi-level greedy generation for a raw-token prefix —
+    /// generate(None, prefix, temperature=0, soft_decisions=true,
+    /// soft_temperature=4.0, use_kv_cache=false) from the reference.
+    /// </summary>
+    public NcmGenerationResult Generate(ReadOnlySpan<int> prefixIds)
+    {
+        if (prefixIds.Length != _p)
+        {
+            throw new ArgumentException($"prefix must hold {_p} token ids", nameof(prefixIds));
+        }
+
+        int tMax = _p + _l;
+        Scratch s = new(tMax, _g, _hd, _m, _l, _c);
+
+        // ---- prefix: raw token ids -> encoder embedding -> generator projection ----
+        float[] zPrefix = new float[_p * _c];
+        float[] prefixEmb = new float[_p * _g];
+        DenseOps.Embedding(_encWte, _inVocab, _c, prefixIds, zPrefix);
+        DenseOps.Linear(zPrefix, _p, _c, _wtew, _g, _wteb, prefixEmb);
+
+        // ---- level 0: learned query token, no autoregressive input ----
+        float[] q0 = new float[_g];
+        DenseOps.Linear(_l0q, 1, _c, _wtew, _g, _wteb, q0);
+        AddLevelEmbeddingRow(q0, (int)_lvl[0]);
+
+        int t0 = _p + 1;
+        AssembleSequence(s.H, prefixEmb, q0);
+        BuildLevelRope(s, t0, 1);
+        RunBlocks(s.H, t0, s);
+        NormOps.LayerNorm(s.H, s.HLn, t0, _g, _lnfw, _lnfb, NormEps);
+
+        float[] logits0 = new float[_cb];
+        DenseOps.Linear(s.HLn.AsSpan(_p * _g), 1, _g, _headW[0], _cb, _headB[0], logits0);
+        int[] codes0 = new int[1];
+        DenseOps.ArgMaxRows(logits0, 1, _cb, codes0);
+        float[] soft = SoftEmbedding(logits0, 1, 0);
+
+        int[][] perLevelCodes = new int[_nLevels][];
+        float[][][] perLevelLogits = new float[_nLevels][][];
+        perLevelCodes[0] = codes0;
+        perLevelLogits[0] = new[] { (float[])logits0.Clone() };
+        float[][] trajectory = new float[_nLevels][];
+        float[] zHat = new float[_l * _c];
+
+        // ---- levels 1..K-1: autoregressive latent loop ----
+        int levelAcum = _levels[0];
+        for (int li = 0; li < _nLevels - 1; li++)
+        {
+            int nextLevel = li + 1;
+            int len = _levels[nextLevel];
+
+            // get_next_autoregressive_input(level_idx=li): upsample the soft
+            // embedding of level li to the full context, Phi-blend, add into
+            // z_hat, then area-resize to the next level length.
+            float[] up = new float[_l * _c];
+            if (li == 0)
+            {
+                // learned level-0 upsampler: ConvTranspose1d k=stride=89, no bias
+                ConvOps.ConvTranspose1dStrided(soft, 1, _c, _upW, _l, [], _c, up);
+            }
+            else
+            {
+                ResampleOps.InterpolateLinear(soft, _levels[li], _l, _c, up);
+            }
+
+            ApplyPhi(up, _l, li, s);
+            for (int i = 0; i < up.Length; i++)
+            {
+                zHat[i] += up[i];
+            }
+
+            trajectory[li] = (float[])zHat.Clone();
+
+            float[] x = new float[len * _c];
+            ResampleOps.InterpolateArea(zHat, _l, len, _c, x);
+
+            // next level input: wte projection + per-position level embedding
+            float[] xG = new float[len * _g];
+            DenseOps.Linear(x, len, _c, _wtew, _g, _wteb, xG);
+            for (int r = 0; r < len; r++)
+            {
+                AddLevelEmbeddingRow(xG.AsSpan(r * _g, _g), (int)_lvl[levelAcum + r]);
+            }
+
+            levelAcum += len;
+
+            // stateless per-level decode over [prefix; level]
+            int t = _p + len;
+            AssembleSequence(s.H, prefixEmb, xG);
+            BuildLevelRope(s, t, len);
+            RunBlocks(s.H, t, s);
+            NormOps.LayerNorm(s.H, s.HLn, t, _g, _lnfw, _lnfb, NormEps);
+
+            float[] logits = new float[len * _cb];
+            DenseOps.Linear(s.HLn.AsSpan(_p * _g), len, _g, _headW[nextLevel], _cb, _headB[nextLevel], logits);
+            int[] codes = new int[len];
+            DenseOps.ArgMaxRows(logits, len, _cb, codes);
+
+            perLevelCodes[nextLevel] = codes;
+            perLevelLogits[nextLevel] = Reshape(logits, len, _cb);
+            soft = SoftEmbedding(logits, len, nextLevel);
+        }
+
+        // ---- final latent: Phi on the last level's soft embedding (no upsample) ----
+        ApplyPhi(soft, _l, _nLevels - 1, s);
+        for (int i = 0; i < soft.Length; i++)
+        {
+            zHat[i] += soft[i];
+        }
+
+        trajectory[_nLevels - 1] = (float[])zHat.Clone();
+
+        // ---- flatten ----
+        int[] flat = new int[_total];
+        int off = 0;
+        for (int k = 0; k < _nLevels; k++)
+        {
+            Array.Copy(perLevelCodes[k], 0, flat, off, _levels[k]);
+            off += _levels[k];
+        }
+
+        float[] zhats = new float[_nLevels * _l * _c];
+        for (int k = 0; k < _nLevels; k++)
+        {
+            trajectory[k].CopyTo(zhats, k * _l * _c);
+        }
+
+        return new NcmGenerationResult
+        {
+            FlatCodes = flat,
+            PerLevelCodes = perLevelCodes,
+            PerLevelLogits = perLevelLogits,
+            Zhats = zhats,
+        };
+    }
+
+    private void RunBlocks(float[] h, int t, Scratch s)
+    {
+        for (int b = 0; b < _nl; b++)
+        {
+            // ---- attention sub-layer: LN -> attention -> residual ----
+            NormOps.LayerNorm(h, s.Ln1, t, _g, _ln1w[b], _ln1b[b], NormEps);
+            DenseOps.Linear(s.Ln1, t, _g, _qkvW[b], 3 * _g, _qkvB[b], s.Qkv);
+            for (int head = 0; head < _nh; head++)
+            {
+                int qOff = head * _hd;
+                int kOff = _g + head * _hd;
+                int vOff = 2 * _g + head * _hd;
+                for (int r = 0; r < t; r++)
+                {
+                    int src = r * 3 * _g;
+                    s.Qkv.AsSpan(src + qOff, _hd).CopyTo(s.Qh.AsSpan(r * _hd, _hd));
+                    s.Qkv.AsSpan(src + kOff, _hd).CopyTo(s.Kh.AsSpan(r * _hd, _hd));
+                    s.Qkv.AsSpan(src + vOff, _hd).CopyTo(s.Vh.AsSpan(r * _hd, _hd));
+                }
+
+                NormOps.RmsNorm(s.Qh, s.Qn, t, _hd, _qnW[b], NormEps);
+                NormOps.RmsNorm(s.Kh, s.Kn, t, _hd, _knW[b], NormEps);
+                RopeOps.Apply(s.Qn, t, _hd, s.Cos, s.Sin, s.QRot);
+                RopeOps.Apply(s.Kn, t, _hd, s.Cos, s.Sin, s.KRot);
+
+                DenseOps.MatMulTransposedB(s.QRot, t, _hd, s.KRot, t, s.Scores);
+                for (int i = 0; i < t * t; i++)
+                {
+                    s.Scores[i] = s.Scores[i] * _attnScale + s.Mask[i];
+                }
+
+                ActivationOps.SoftmaxRows(s.Scores, s.Probs, t, t);
+                DenseOps.MatMul(s.Probs, t, t, s.Vh, _hd, s.VOut);
+                for (int r = 0; r < t; r++)
+                {
+                    s.VOut.AsSpan(r * _hd, _hd).CopyTo(s.AttnOut.AsSpan(r * _g + qOff, _hd));
+                }
+            }
+
+            DenseOps.Linear(s.AttnOut, t, _g, _cpW[b], _g, _cpB[b], s.MlpOut);
+            for (int i = 0; i < t * _g; i++)
+            {
+                h[i] += s.MlpOut[i];
+            }
+
+            // ---- MLP sub-layer: LN -> fc -> exact GELU -> proj -> residual ----
+            NormOps.LayerNorm(h, s.Ln2, t, _g, _ln2w[b], _ln2b[b], NormEps);
+            DenseOps.Linear(s.Ln2, t, _g, _fcW[b], _m, _fcB[b], s.Fc);
+            ActivationOps.Gelu(s.Fc, s.GeluOut);
+            DenseOps.Linear(s.GeluOut, t, _m, _mpW[b], _g, _mpB[b], s.MlpOut);
+            for (int i = 0; i < t * _g; i++)
+            {
+                h[i] += s.MlpOut[i];
+            }
+        }
+    }
+
+    private void BuildLevelRope(Scratch s, int t, int levelLen)
+    {
+        // Additive attention mask: prefix rows may not see level columns (-inf);
+        // level rows see the whole [prefix; level] sequence (bidirectional within
+        // the level — codes are predicted in parallel).
+        s.Mask.AsSpan(0, t * t).Clear();
+        for (int r = 0; r < _p; r++)
+        {
+            int rowBase = r * t;
+            for (int c = _p; c < t; c++)
+            {
+                s.Mask[rowBase + c] = float.NegativeInfinity;
+            }
+        }
+
+        // rope positions: prefix 0..p-1, then level 0..levelLen-1
+        for (int i = 0; i < levelLen; i++)
+        {
+            _ropePos[_p + i] = i;
+        }
+
+        RopeOps.BuildTables(_ropePos.AsSpan(0, t), _hd, RopeBase,
+            s.Cos.AsSpan(0, t * _hd), s.Sin.AsSpan(0, t * _hd));
+    }
+
+    private void ApplyPhi(float[] h, int len, int levelIdx, Scratch s)
+    {
+        // quant_resi Phi: (1-r)*h + r*Conv1dSame(h) with r = 0.5 (non-learnable).
+        ConvOps.Conv1dSame(h, len, _c, _phiW[levelIdx], _phiB[levelIdx], _c, s.PhiConv);
+        for (int i = 0; i < len * _c; i++)
+        {
+            h[i] = h[i] * (1f - PhiRatio) + s.PhiConv[i] * PhiRatio;
+        }
+    }
+
+    private float[] SoftEmbedding(float[] logits, int len, int level)
+    {
+        // _soft_code_embedding: softmax(logits / T) @ E_level in fp32 (the
+        // reference disables autocast here so decisions stay float32).
+        float[] scaled = new float[logits.Length];
+        for (int i = 0; i < logits.Length; i++)
+        {
+            scaled[i] = logits[i] / SoftTemperature;
+        }
+
+        float[] probs = new float[logits.Length];
+        ActivationOps.SoftmaxRows(scaled, probs, len, _cb);
+        float[] zq = new float[len * _c];
+        DenseOps.MatMul(probs, len, _cb, _embW[level], _c, zq);
+        return zq;
+    }
+
+    private void AddLevelEmbeddingRow(Span<float> row, int levelId)
+    {
+        int wBase = levelId * _g;
+        for (int i = 0; i < _g; i++)
+        {
+            row[i] += _wle[wBase + i];
+        }
+    }
+
+    private void AssembleSequence(float[] h, float[] prefixEmb, float[] levelEmb)
+    {
+        prefixEmb.CopyTo(h, 0);
+        levelEmb.CopyTo(h, _p * _g);
+    }
+
+    private static float[][] Reshape(float[] data, int rows, int cols)
+    {
+        var result = new float[rows][];
+        for (int r = 0; r < rows; r++)
+        {
+            result[r] = data.AsSpan(r * cols, cols).ToArray();
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// quant.PhiNonShared level selection: Phi k is picked by
+    /// argmin |ticks - levelIdx/(K-1)| with ticks = linspace(1/(2K), 1-1/(2K), K)
+    /// (the K == 4 variant uses 1/(3K) edges). For K = 12 this is the identity;
+    /// implemented faithfully so other checkpoints map identically.
+    /// </summary>
+    private static int[] BuildPhiLevelMap(int nLevels)
+    {
+        var map = new int[nLevels];
+        double edge = nLevels == 4 ? 1.0 / 3.0 / nLevels : 1.0 / 2.0 / nLevels;
+        double lo = edge;
+        double hi = 1.0 - edge;
+        for (int j = 0; j < nLevels; j++)
+        {
+            double at = j / (double)Math.Max(nLevels - 1, 1);
+            int best = 0;
+            double bestDiff = double.MaxValue;
+            for (int i = 0; i < nLevels; i++)
+            {
+                double tick = lo + (hi - lo) * i / (nLevels - 1);
+                double d = Math.Abs(tick - at);
+                if (d < bestDiff)
+                {
+                    bestDiff = d;
+                    best = i;
+                }
+            }
+
+            map[j] = best;
+        }
+
+        return map;
+    }
+
+    /// <summary>Per-call scratch buffers (generation holds no shared state).</summary>
+    private sealed class Scratch
+    {
+        public readonly float[] H, HLn, Ln1, Ln2, Qkv, AttnOut, MlpOut, Fc, GeluOut;
+        public readonly float[] Scores, Probs, Mask, Cos, Sin, PhiConv;
+        public readonly float[] Qh, Kh, Vh, Qn, Kn, QRot, KRot, VOut;
+
+        public Scratch(int tMax, int g, int hd, int m, int l, int c)
+        {
+            H = new float[tMax * g];
+            HLn = new float[tMax * g];
+            Ln1 = new float[tMax * g];
+            Ln2 = new float[tMax * g];
+            Qkv = new float[tMax * 3 * g];
+            AttnOut = new float[tMax * g];
+            MlpOut = new float[tMax * g];
+            Fc = new float[tMax * m];
+            GeluOut = new float[tMax * m];
+            Scores = new float[tMax * tMax];
+            Probs = new float[tMax * tMax];
+            Mask = new float[tMax * tMax];
+            Cos = new float[tMax * hd];
+            Sin = new float[tMax * hd];
+            PhiConv = new float[l * c];
+            Qh = new float[tMax * hd];
+            Kh = new float[tMax * hd];
+            Vh = new float[tMax * hd];
+            Qn = new float[tMax * hd];
+            Kn = new float[tMax * hd];
+            QRot = new float[tMax * hd];
+            KRot = new float[tMax * hd];
+            VOut = new float[tMax * hd];
+        }
+    }
+}
