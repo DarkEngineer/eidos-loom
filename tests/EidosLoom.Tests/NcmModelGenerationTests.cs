@@ -119,7 +119,13 @@ public sealed class NcmModelGenerationTests
 /// </summary>
 public sealed class NcmGenerationFixture
 {
-    public bool Available { get; }
+    /// <summary>
+    /// True once the local checkpoint loaded. Derived from the load result so a
+    /// successful path can never leave the guard false and silently skip facts
+    /// (the original get-only auto-property was only ever assigned false —
+    /// every Ncm fact skipped its assertions while the fixture still generated).
+    /// </summary>
+    public bool Available => Weights is not null;
     public bool ZhatsAvailable { get; }
     public NcmWeights? Weights { get; }
     public NcmGenerationResult? Result { get; }
@@ -146,7 +152,6 @@ public sealed class NcmGenerationFixture
 
         if (!File.Exists(tokenizerPath) || !File.Exists(generatorPath))
         {
-            Available = false;
             return;
         }
 
