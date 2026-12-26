@@ -25,31 +25,32 @@ Per the paper: 21× faster than the strongest diffusion baseline on LM1B, 10× o
 
 Important architectural detail from the paper (§3.3): the decoder maps **any** reconstruction ẑ⁽ᵏ⁾ to token distributions (nested-dropout training teaches it partial reconstructions) — intermediate level previews (`LevelDraft`) are therefore a first-class scenario, not a workaround.
 
-## Status: Phases 0–2 complete
+## Status: Phases 0–3 complete
 
 - **Contracts** (`src/EidosLoom.Engine/Contracts/`): `IConceptGenerator`, `IResidualReconstruction`, `ITextDecoder` — the orchestration layer is separated from the compute backend.
 - **Config** (`Model/NcmModelConfig`): K, ℓ_k, |V_k|, d with full validation (ℓ strictly increasing, sizes positive).
 - **Level loop** (`Core/LevelwiseGenerator`): ẑ⁽⁰⁾ = 0 → k = 1..K → codes → ẑ⁽ᵏ⁾ → preview/decoding. `CancellationToken` support, `IAsyncEnumerable<GenerationEvent>` streaming with `LevelDraft` snapshots, and NFE/TTFC/time-breakdown metrics.
 - **Simulated backend** (`Backends/Simulated/`): deterministic reference for end-to-end runs without weights (tests + demo). Production ONNX backend from HF weights — follow-up.
 - **Phase 2 — memory & batching** (`Buffers/`, `Scheduling/`): `BufferPool<T>` (length-keyed, metrics, thread-safe), `LengthBuckets` (fixed target-length ladder), `LevelSyncScheduler` (level-synchronous waves grouped by bucket × level, one batched backend call per chunk via `ILevelBatchedGenerator`, pooled state buffers with a leak-free lifecycle, output trimming to the requested length), pooled reconstruction (`UpdatePooled` + `CreateBorrowed`).
-- **Tests**: 71 unit tests (xUnit, .NET 11).
+- **Phase 3 — metrics & benchmarks** (`Metrics/`, `benchmarks/EidosLoom.Benchmarks/`): `RunRecorder` (p50/p95/p99 over NFE, TTFC, total time and the generator/reconstruction/decoder breakdown), `EngineMeter` (`System.Diagnostics.Metrics`), BenchmarkDotNet harness (generation length matrix, scheduler batching, pooled-vs-immutable reconstruction). Results and methodology: [`docs/benchmarks.md`](docs/benchmarks.md).
+- **Tests**: 79 unit tests (xUnit, .NET 11).
 
 ### Thread safety
 
-A single `LevelwiseGenerator` instance (and the simulated backends) can be shared across **many parallel sessions**: the loop uses only local variables, `ReconstructionState` is immutable (defensive copy in `Create`), the config exposes read-only collections (`Array.AsReadOnly`), and lazy codebook table building is thread-safe (`LazyInitializer`). Verified by `ConcurrencyTests` (16 parallel sessions on a shared engine + 8 parallel `StreamAsync` enumerations; per-seed determinism preserved). Phase 2 adds `LevelSyncScheduler` + `BufferPool<T>` — per-run state is local, rented buffers are returned on every path (including cancellation), verified by `LevelSyncSchedulerTests` (concurrent schedulers sharing one pool).
+A single `LevelwiseGenerator` instance (and the simulated backends) can be shared across **many parallel sessions**: the loop uses only local variables, `ReconstructionState` is immutable (defensive copy in `Create`), the config exposes read-only collections (`Array.AsReadOnly`), and lazy codebook table building is thread-safe (`LazyInitializer`). Verified by `ConcurrencyTests` (16 parallel sessions on a shared engine + 8 parallel `StreamAsync` enumerations; per-seed determinism preserved). Phase 2 adds `LevelSyncScheduler` + `BufferPool<T>` — per-run state is local, rented buffers are returned on every path (including cancellation), verified by `LevelSyncSchedulerTests` (concurrent schedulers sharing one pool). Phase 3 adds `RunRecorder`/`EngineMeter` — both thread-safe under concurrent recording.
 
 ## Running
 
 ```bash
-dotnet test                                       # 71 tests
-dotnet run --project samples/EidosLoom.Sample     # demo: level previews + 4 parallel sessions
+dotnet test                                       # 79 tests
+dotnet run --project samples/EidosLoom.Sample     # demo: level previews + 4 parallel sessions + scheduler
+dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks -- --stats   # p50/p95/p99 metrics demo
 ```
 
-## Roadmap (Phases 3–4 of the plan)
+## Roadmap (Phase 4 of the plan)
 
-- **Phase 3** — benchmarks: NFE, TTFC, level-K completion time, time breakdown (generator vs reconstruction vs decoder), p50/p95/p99 percentiles, peak VRAM/RAM; `BenchmarkDotNet` + `System.Diagnostics.Metrics`.
-- **Phase 4** — ablations: separate quantization of the generator vs the frozen VQ/decoder, variable-length response overhead, go/no-go decision vs mature NTP engines.
-- **Production backend** — export `tokenizer.pt` / `generator.pt` from HF weights to ONNX Runtime; the contracts are already prepared for it.
+- **Phase 4** — ablations: separate quantization of the generator vs the frozen VQ/decoder, variable-length response overhead, go/no-go decision vs mature NTP engines (incl. the NTP baseline comparison for the Phase 3 metric matrix).
+- **Production backend** — export `tokenizer.pt` / `generator.pt` from HF weights to ONNX Runtime; the contracts are already prepared for it. Batching gains measured with the simulated backend are small by construction (~5%) — they become dominant with a real transformer backend; peak VRAM is measurable only there.
 
 ## Sources
 
@@ -61,4 +62,4 @@ dotnet run --project samples/EidosLoom.Sample     # demo: level previews + 4 par
 
 ---
 
-*Repo: `dark-eternity/eidos-loom` (Forgejo, https://git.home.internal/dark-eternity/eidos-loom). Target: .NET 11 (STS; reverting to .NET 10 LTS = TFM change in 3 csproj files).*
+*Repo: `dark-eternity/eidos-loom` (Forgejo, https://git.home.internal/dark-eternity/eidos-loom). Target: .NET 11 (STS; reverting to .NET 10 LTS = TFM change in 4 csproj files).*

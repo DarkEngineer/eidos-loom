@@ -1,0 +1,130 @@
+# Benchmarks (Phase 3)
+
+Measurement harness for the Phase 3 metric matrix of the NCM deployment plan:
+**NFE, TTFC, level-K completion time, time breakdown (generator vs reconstruction vs
+decoder), p50/p95/p99 percentiles, allocation (RAM proxy)**.
+
+> **Scope note.** All numbers below were produced with the **simulated backend**
+> (deterministic reference, no weights). They measure *engine orchestration overhead*
+> and *memory behaviour* — not model FLOPs. Swap in the ONNX backend to get real
+> inference numbers; the contracts are already prepared for it.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Hardware | AMD Ryzen AI MAX+ 395 w/ Radeon 8060S @ 4.59 GHz (container: 3 logical / 16 physical cores as reported by BDN), Debian GNU/Linux 13 |
+| Runtime | .NET 11.0.0 (11.0.26.53018), RyuJIT x86-64-v4 |
+| Harness | BenchmarkDotNet **0.16.0-preview.2** (≥ 0.16.0-preview.2 required — 0.15.x rejects the .NET 11 runtime moniker with `GetRuntimeVersion not implemented`) |
+| Job | `ShortRun` (3 warmup + 3 iterations, 1 launch), `MemoryDiagnoser` |
+| Date | 2026-12-26 |
+
+## How to run
+
+```bash
+cd ~/.hermes/eidos-loom
+
+# percentile demo (RunRecorder + EngineMeter, 100 runs, prints the p50/p95/p99 table)
+dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks -- --stats
+
+# full benchmark matrix (slow)
+dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks
+
+# shorter / smoke variants
+dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks -- --job Short --filter '*'
+dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks -- --job Dry --filter '*'
+```
+
+Reports land in `BenchmarkDotNet.Artifacts/results/` (repo root, gitignored).
+
+## Benchmark classes
+
+| Class | What it measures | Parameters |
+|---|---|---|
+| `GenerationBenchmarks` | Single-session generation, end-to-end wall time + allocations | L ∈ {64, 128, 256, 512}, K=4, d=32 |
+| `SchedulerBenchmarks` | `LevelSyncScheduler` batched runs (8 × L=256) with a pooled `BufferPool<float>` | batch size ∈ {1, 4, 8} |
+| `ReconstructionBenchmarks` | `Update` (immutable) vs `UpdatePooled` (in-place) at L=256, d=32 | baseline vs pooled |
+| `StatsDemo` (`--stats`) | 100 engine runs recorded through `RunRecorder` + `EngineMeter` | — |
+
+## Results (ShortRun job, 2026-12-26)
+
+### 1. Generation — length matrix (K=4, d=32, simulated backend)
+
+| L | Mean | Error | Gen0 | Allocated |
+|---:|---:|---:|---:|---:|
+| 64 | 18.82 μs | 7.12 μs | 4.73 | 77.53 KB |
+| 128 | 34.67 μs | 28.55 μs | 9.22 | 151.38 KB |
+| 256 | 63.34 μs | 18.11 μs | 18.19 | 299.07 KB |
+| 512 | 126.94 μs | 12.24 μs | 36.13 | 594.25 KB |
+
+**Interpretation:** wall time and allocations scale ~linearly with L (NFE is fixed at
+K=4 by construction — eq. 4 of the paper: one forward pass per level). Allocated bytes
+track the L × d state buffers plus per-level code lists.
+
+### 2. Scheduler — batch size (8 requests × L=256, pooled buffers)
+
+| Batch size | Mean | Allocated |
+|---:|---:|---:|
+| 1 | 464.7 μs | 93.14 KB |
+| 4 | 441.9 μs | 86.58 KB |
+| 8 | 443.4 μs | 85.48 KB |
+
+**Interpretation:** with the simulated backend, batching changes wall time by only ~5%
+(465 → 442 μs) — backend calls are ~15 μs each, so orchestration dominates. Pooling
+still cuts allocations (~8%). **With a real transformer backend each generator call
+becomes a forward pass and batching gains become dominant** — re-measure after the ONNX
+backend lands.
+
+### 3. Reconstruction — pooled vs immutable (L=256, d=32, level 1)
+
+| Method | Mean | Ratio | Allocated | Alloc ratio |
+|---|---:|---:|---:|---:|
+| `Update` (baseline) | 7.818 μs | 1.00 | 65,680 B | 1.000 |
+| `UpdatePooled` | 6.046 μs | 0.77 | 96 B | 0.001 |
+
+**Interpretation:** the pooled path is **23% faster** and allocates **~685× less**
+(96 B vs 64 KB per call) — it writes in place into a rented buffer instead of cloning
+the state twice. This is the Phase 2 pooling design paying off exactly as intended.
+
+### 4. Percentiles — RunRecorder over 100 runs (L=256, K=4, d=32)
+
+`dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks -- --stats`:
+
+```text
+Runs: 100  (L=256, K=4, d=32, simulated backend, seed = run index)
+NFE                    min=    4.000  p50=    4.000  p95=    4.000  p99=    4.000  max=    4.000  mean=    4.000
+TTFC (ms)              min=    0.021  p50=    0.028  p95=    0.034  p99=    0.098  max=    5.024  mean=    0.076
+Total (ms)             min=    0.115  p50=    0.153  p95=    0.217  p99=    1.184  max=    6.842  mean=    0.233
+Generator (ms)         min=    0.039  p50=    0.041  p95=    0.048  p99=    0.071  max=    1.341  mean=    0.055
+Reconstruction (ms)    min=    0.053  p50=    0.086  p95=    0.121  p99=    0.334  max=    4.467  mean=    0.125
+Decoder (ms)           min=    0.011  p50=    0.012  p95=    0.017  p99=    0.534  max=    0.927  mean=    0.028
+```
+
+**Interpretation:**
+- **NFE = 4.000 at every percentile** — deterministic by construction (K levels × 1 pass).
+- **Reconstruction dominates** the steady-state budget (p50 0.086 ms vs 0.041 ms
+  generator, 0.012 ms decoder) — the L × d accumulation across K levels is the hot path
+  in the simulated backend; with a real backend the generator share will rise.
+- **p99/max outliers (1–7 ms)** are JIT/GC warm-up spikes from the first runs of the
+  process; steady-state p50/p95 are two orders of magnitude tighter.
+
+## Metrics stack (how to instrument an app)
+
+- `RunRecorder` — `Record(GenerationStats)` per run, `Snapshot()` → `RunSnapshot` with
+  `PercentileSummary` (min/p50/p95/p99/max/mean, linear interpolation) for NFE, TTFC,
+  total and each breakdown component. Thread-safe.
+- `EngineMeter` — `System.Diagnostics.Metrics` on meter `EidosLoom.Engine`: histograms
+  `eidosloom.ttfc.ms`, `eidosloom.total.ms`, `eidosloom.generator.ms`,
+  `eidosloom.reconstruction.ms`, `eidosloom.decoder.ms`, `eidosloom.nfe` and counter
+  `eidosloom.runs`. Attach a `MeterListener` (tests) or an OTLP/Prometheus exporter
+  (production); optional `source` tag per record.
+
+## Caveats & next steps
+
+1. **Simulated backend** — these are orchestration numbers. Phase 4 re-measures with the
+   ONNX backend (real forward passes) and adds the **NTP baseline comparison** for the
+   go/no-go decision.
+2. **VRAM** — not measurable on the CPU simulated backend; the `MemoryDiagnoser`
+   *Allocated* column is the RAM proxy. Peak VRAM comes with the ONNX GPU backend.
+3. **ShortRun job** — initial numbers (3 iterations). Use the default job for
+   publication-grade statistics.
