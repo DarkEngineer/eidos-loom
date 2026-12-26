@@ -15,6 +15,7 @@ public sealed class GpuComputeContext : IDisposable
     private readonly CudaDriverApi.ComputeFunctions _api;
     private readonly UIntPtr _context;
     private readonly Lazy<UIntPtr> _sgemmFunction;
+    private readonly Lazy<UIntPtr> _sgemmFunctionTiled;
     private bool _disposed;
 
     /// <summary>Vendor of the runtime backing this context.</summary>
@@ -34,7 +35,12 @@ public sealed class GpuComputeContext : IDisposable
         _context = context;
         Device = device;
         DeviceIndex = deviceIndex;
-        _sgemmFunction = new Lazy<UIntPtr>(LoadSgemmFunction, LazyThreadSafetyMode.ExecutionAndPublication);
+        _sgemmFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.SgemmF32Nn, "sgemm_f32_nn"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _sgemmFunctionTiled = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.SgemmF32NnTiled, "sgemm_f32_nn_tiled"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     /// <summary>
@@ -121,12 +127,14 @@ public sealed class GpuComputeContext : IDisposable
 
     internal UIntPtr SgemmFunction => _sgemmFunction.Value;
 
-    private UIntPtr LoadSgemmFunction()
+    internal UIntPtr SgemmFunctionTiled => _sgemmFunctionTiled.Value;
+
+    private UIntPtr LoadFunction(string ptx, string functionName)
     {
         Bind();
 
         // PTX is source text: the driver JIT-compiles it for the actual GPU at load time.
-        byte[] image = Encoding.ASCII.GetBytes(PtxSources.SgemmF32Nn + "\0");
+        byte[] image = Encoding.ASCII.GetBytes(ptx + "\0");
         GCHandle pinnedImage = GCHandle.Alloc(image, GCHandleType.Pinned);
 
         // When the driver's PTX compiler rejects the source, its exact complaint lands in
@@ -175,7 +183,7 @@ public sealed class GpuComputeContext : IDisposable
                             $"JIT error log: {ReadLog(errorLog)}. JIT info log: {ReadLog(infoLog)}");
                     }
 
-                    byte[] name = Encoding.ASCII.GetBytes("sgemm_f32_nn\0");
+                    byte[] name = Encoding.ASCII.GetBytes(functionName + "\0");
                     GCHandle pinnedName = GCHandle.Alloc(name, GCHandleType.Pinned);
                     try
                     {
