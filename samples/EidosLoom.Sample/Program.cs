@@ -3,6 +3,7 @@ using EidosLoom.Engine.Buffers;
 using EidosLoom.Engine.Core;
 using EidosLoom.Engine.Model;
 using EidosLoom.Engine.Scheduling;
+using EidosLoom.Gpu;
 using EidosLoom.Model;
 
 // Eidos Loom — reference NCM generation simulation (Phase 1, no model weights).
@@ -11,6 +12,13 @@ using EidosLoom.Model;
 //
 // `--ncm [dir]` switches to the REAL engine: pure-managed transcribed NCM backends
 // on the sudoku/easy checkpoint (~162 MB, dev-time converted; tools/convert_weights.py).
+// `--gpu-info` prints detected GPU runtimes (CUDA + ROCm/HIP) and the fallback decision.
+
+if (args.Contains("--gpu-info"))
+{
+    RunGpuInfo();
+    return;
+}
 
 if (args.Contains("--ncm"))
 {
@@ -193,4 +201,29 @@ static async Task RunNcmDemoAsync(string[] args)
                 break;
         }
     }
+}
+
+static void RunGpuInfo()
+{
+    Console.WriteLine("=== Eidos Loom — GPU device detection (CUDA + ROCm/HIP) ===");
+
+    IReadOnlyList<GpuDeviceDescriptor> devices = GpuDetector.DescribeAll();
+    if (devices.Count == 0)
+    {
+        Console.WriteLine("No GPU runtime detected — generation falls back to the CPU backend (G1, pure-managed SIMD).");
+        Console.WriteLine("CUDA: install the NVIDIA driver (libcuda.so.1 / nvcuda.dll).");
+        Console.WriteLine("ROCm: install the AMD ROCm runtime (libamdhip64.so / amdhip64.dll).");
+        return;
+    }
+
+    foreach (GpuDeviceDescriptor device in devices)
+    {
+        string capability = device.ComputeCapability is { } cc ? $", sm_{cc.Major}{cc.Minor}" : "";
+        string sms = device.MultiprocessorCount is { } count ? $", {count} SMs" : "";
+        string vram = device.VramBytes > 0 ? $" — {device.VramBytes / (1024.0 * 1024.0 * 1024.0):F1} GiB" : "";
+        Console.WriteLine($"[{device.Vendor}] device {device.Index}: {device.Name}{capability}{sms}{vram}");
+    }
+
+    IGpuRuntime? preferred = GpuDetector.PreferredRuntime;
+    Console.WriteLine($"Preferred runtime: {preferred?.Vendor.ToString() ?? "none"} (CUDA before ROCm; CPU fallback G1 otherwise).");
 }
