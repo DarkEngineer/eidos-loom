@@ -201,17 +201,123 @@ public class GpuKernelTests
         }
     }
 
+    [Fact]
+    public void SgemmF32NnBatched_MatchesCpuReference_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            // Batch of deliberately NOT tile-aligned matrices (M=100, N=68,
+            // K=52 — the tiled fact's boundary guards, multiplied through the
+            // batch index: catches per-matrix stride/offset bugs).
+            const int batch = 3;
+            const int m = 100;
+            const int n = 68;
+            const int k = 52;
+
+            float[] a = new float[batch * m * k];
+            float[] b = new float[batch * k * n];
+            float[] expected = new float[batch * m * n];
+            for (int i = 0; i < batch; i++)
+            {
+                FillDeterministic(a, i * m * k, m * k, seed: (uint)(11 + i));
+                FillDeterministic(b, i * k * n, k * n, seed: (uint)(13 + i));
+                float[] block = NaiveSgemm(a.AsSpan(i * m * k, m * k), b.AsSpan(i * k * n, k * n), m, n, k);
+                block.CopyTo(expected, i * m * n);
+            }
+
+            using GpuBuffer deviceA = GpuBuffer.Allocate(context, batch * m * k);
+            using GpuBuffer deviceB = GpuBuffer.Allocate(context, batch * k * n);
+            using GpuBuffer deviceC = GpuBuffer.Allocate(context, batch * m * n);
+            deviceA.UploadFrom(a);
+            deviceB.UploadFrom(b);
+
+            GpuKernels.SgemmF32NnBatched(context, deviceA, deviceB, deviceC, m, n, k, batch);
+            context.Synchronize();
+
+            float[] actual = new float[batch * m * n];
+            deviceC.DownloadTo(actual);
+
+            double maxDiff = 0;
+            bool anyNonZero = false;
+            for (int i = 0; i < actual.Length; i++)
+            {
+                maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+                anyNonZero |= actual[i] != 0f;
+            }
+
+            Assert.True(anyNonZero, "batched kernel produced an all-zero output — it did not run");
+            Assert.True(maxDiff < 1.0e-2, $"batched sgemm max abs diff {maxDiff:E2} exceeds 1e-2");
+        }
+    }
+
+    [Fact]
+    public void SgemmF32NnBatched_BatchOne_MatchesCpuReference_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            // batch=1 with a rectangular tile-aligned shape: the batch offset
+            // must be exactly zero for the first matrix — catches z-index
+            // arithmetic bugs that only show up at batch 0.
+            const int m = 96;
+            const int n = 64;
+            const int k = 128;
+
+            float[] a = DeterministicMatrix(m * k, seed: 17);
+            float[] b = DeterministicMatrix(k * n, seed: 19);
+            float[] expected = NaiveSgemm(a, b, m, n, k);
+
+            using GpuBuffer deviceA = GpuBuffer.Allocate(context, m * k);
+            using GpuBuffer deviceB = GpuBuffer.Allocate(context, k * n);
+            using GpuBuffer deviceC = GpuBuffer.Allocate(context, m * n);
+            deviceA.UploadFrom(a);
+            deviceB.UploadFrom(b);
+
+            GpuKernels.SgemmF32NnBatched(context, deviceA, deviceB, deviceC, m, n, k, 1);
+            context.Synchronize();
+
+            float[] actual = new float[m * n];
+            deviceC.DownloadTo(actual);
+
+            double maxDiff = 0;
+            for (int i = 0; i < actual.Length; i++)
+            {
+                maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+            }
+
+            Assert.True(maxDiff < 1.0e-2, $"batched sgemm (batch=1) max abs diff {maxDiff:E2} exceeds 1e-2");
+        }
+    }
+
     private static float[] DeterministicMatrix(int count, uint seed)
     {
         float[] matrix = new float[count];
+        FillDeterministic(matrix, 0, count, seed);
+        return matrix;
+    }
+
+    /// <summary>LCG filler writing `count` values into `target` at `offset` (same stream as DeterministicMatrix).</summary>
+    private static void FillDeterministic(float[] target, int offset, int count, uint seed)
+    {
         uint state = seed;
         for (int i = 0; i < count; i++)
         {
             state = state * 1664525 + 1013904223;
-            matrix[i] = ((state >> 8) & 0xFFFFFF) / 16777216.0f;
+            target[offset + i] = ((state >> 8) & 0xFFFFFF) / 16777216.0f;
         }
-
-        return matrix;
     }
 
     /// <summary>Independent naive oracle (row-major): C = A·B.</summary>
