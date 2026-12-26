@@ -25,6 +25,13 @@ public sealed class NcmGenerationResult
 public sealed record NcmLevelDecode(int[] Codes, float[] SoftEmbedding);
 
 /// <summary>
+/// Batched level-decode result (chunk I): per-sequence greedy codes plus soft
+/// codebook expectations, in input order — one entry per sequence of the
+/// batch, all sharing a single level and state shape.
+/// </summary>
+public sealed record NcmLevelDecodeBatch(IReadOnlyList<int[]> Codes, IReadOnlyList<float[]> SoftEmbeddings);
+
+/// <summary>
 /// Pure-managed transcription of the reference generation path (HazyResearch/ncm
 /// models/next_concept.py + models/quant.py) for the sudoku-easy checkpoint:
 /// stateless per-level decode, soft decisions, greedy codes. Mirrors the torch
@@ -281,6 +288,12 @@ public sealed class NextConceptTransformer
         };
     }
 
+    /// <summary>Model context length L — the fixed row count of the cumulative latent z_hat.</summary>
+    public int ContextLength => _l;
+
+    /// <summary>Model latent dimension C.</summary>
+    public int EmbedDimLatent => _c;
+
     /// <summary>
     /// Prefix embedding (PrefixLen × EmbedDimGenerator) for a raw-token prefix:
     /// the encoder.wte lookup + transformer.wte projection every level decode
@@ -298,6 +311,34 @@ public sealed class NextConceptTransformer
         float[] prefixEmb = new float[_p * _g];
         DenseOps.Embedding(_encWte, _inVocab, _c, prefixIds, zPrefix);
         DenseOps.Linear(zPrefix, _p, _c, _wtew, _g, _wteb, prefixEmb);
+        return prefixEmb;
+    }
+
+    /// <summary>
+    /// Batched <see cref="EmbedPrefix"/>: flat [batch × P × G] row-major, in
+    /// input order. Embedding lookups are row-wise and the projection is a
+    /// single GEMM over all prefix rows, so the result is bitwise identical to
+    /// concatenating individual EmbedPrefix outputs — the batched form simply
+    /// shares the GEMM across the batch.
+    /// </summary>
+    public float[] EmbedPrefixBatched(IReadOnlyList<int[]> prefixIds)
+    {
+        ArgumentNullException.ThrowIfNull(prefixIds);
+
+        int batch = prefixIds.Count;
+        float[] zPrefix = new float[batch * _p * _c];
+        for (int i = 0; i < batch; i++)
+        {
+            if (prefixIds[i].Length != _p)
+            {
+                throw new ArgumentException($"prefix {i} must hold {_p} token ids", nameof(prefixIds));
+            }
+
+            DenseOps.Embedding(_encWte, _inVocab, _c, prefixIds[i], zPrefix.AsSpan(i * _p * _c, _p * _c));
+        }
+
+        float[] prefixEmb = new float[batch * _p * _g];
+        DenseOps.Linear(zPrefix, batch * _p, _c, _wtew, _g, _wteb, prefixEmb);
         return prefixEmb;
     }
 
@@ -381,6 +422,152 @@ public sealed class NextConceptTransformer
         DenseOps.ArgMaxRows(logits, len, _cb, codes);
         float[] soft = SoftEmbedding(logits, len, levelIndex);
         return new NcmLevelDecode(codes, soft);
+    }
+
+    /// <summary>
+    /// Batched decode for N sequences sharing one level and state shape — the
+    /// level-synchronous wave the scheduler issues. Every op in the decode path
+    /// is row-wise or element-wise (Linear dot products, softmax, layer norms,
+    /// attention per (sequence, head) pair), so flattening the batch into single
+    /// GEMMs leaves each sequence bitwise identical to an individual
+    /// <see cref="DecodeLevel"/> call. Inputs are flat row-major:
+    /// prefixEmbeddings [batch × P × G]; cumulativeLatents [batch × L × C]
+    /// (empty for level 0). Returns codes and soft expectations per sequence,
+    /// in input order.
+    /// </summary>
+    public NcmLevelDecodeBatch DecodeLevelBatched(
+        ReadOnlySpan<float> prefixEmbeddings,
+        ReadOnlySpan<float> cumulativeLatents,
+        int levelIndex,
+        int batch)
+    {
+        if (batch <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(batch), "batch must be positive");
+        }
+
+        if (prefixEmbeddings.Length != batch * _p * _g)
+        {
+            throw new ArgumentException(
+                $"prefix embeddings must hold {batch}x{_p}x{_g} values, got {prefixEmbeddings.Length}",
+                nameof(prefixEmbeddings));
+        }
+
+        if (levelIndex < 0 || levelIndex >= _nLevels)
+        {
+            throw new ArgumentOutOfRangeException(nameof(levelIndex), $"level {levelIndex} outside [0,{_nLevels})");
+        }
+
+        int len = _levels[levelIndex];
+        if (levelIndex == 0)
+        {
+            if (!cumulativeLatents.IsEmpty)
+            {
+                throw new ArgumentException(
+                    "level 0 decodes from the learned query token; cumulativeLatents must be empty",
+                    nameof(cumulativeLatents));
+            }
+        }
+        else if (cumulativeLatents.Length != batch * _l * _c)
+        {
+            throw new ArgumentException(
+                $"cumulative latents must hold {batch}x{_l}x{_c} values, got {cumulativeLatents.Length}",
+                nameof(cumulativeLatents));
+        }
+
+        int t = _p + len;
+        int rows = batch * t;
+        Scratch s = new(_p + _l, _g, _hd, _m, _l, _c, batch);
+
+        // ---- level embeddings: one batched projection over all sequences ----
+        float[] levelEmb = new float[batch * len * _g];
+        if (levelIndex == 0)
+        {
+            // Single learned query token shared by every sequence.
+            float[] q0 = new float[_g];
+            DenseOps.Linear(_l0q, 1, _c, _wtew, _g, _wteb, q0);
+            AddLevelEmbeddingRow(q0, (int)_lvl[0]);
+            for (int i = 0; i < batch; i++)
+            {
+                q0.AsSpan().CopyTo(levelEmb.AsSpan(i * len * _g, len * _g));
+            }
+        }
+        else
+        {
+            // Per-sequence area resize, then one wte projection over all rows.
+            float[] x = new float[batch * len * _c];
+            for (int i = 0; i < batch; i++)
+            {
+                ResampleOps.InterpolateArea(
+                    cumulativeLatents.Slice(i * _l * _c, _l * _c), _l, len, _c,
+                    x.AsSpan(i * len * _c, len * _c));
+            }
+
+            DenseOps.Linear(x, batch * len, _c, _wtew, _g, _wteb, levelEmb);
+
+            int levelAcum = 0;
+            for (int k = 0; k < levelIndex; k++)
+            {
+                levelAcum += _levels[k];
+            }
+
+            for (int i = 0; i < batch; i++)
+            {
+                for (int r = 0; r < len; r++)
+                {
+                    AddLevelEmbeddingRow(levelEmb.AsSpan((i * len + r) * _g, _g), (int)_lvl[levelAcum + r]);
+                }
+            }
+        }
+
+        // ---- assemble [batch × (P + len)] sequences: prefix, then level ----
+        float[] h = s.H;
+        for (int i = 0; i < batch; i++)
+        {
+            prefixEmbeddings.Slice(i * _p * _g, _p * _g).CopyTo(h.AsSpan(i * t * _g, _p * _g));
+            levelEmb.AsSpan(i * len * _g, len * _g).CopyTo(h.AsSpan((i * t + _p) * _g, len * _g));
+        }
+
+        // Rope table and attention mask are identical for every sequence (rope
+        // positions are fixed per level); build once for the whole batch.
+        BuildLevelRope(s, t, len);
+        RunBlocksBatched(h, rows, t, s, batch);
+        NormOps.LayerNorm(h, s.HLn, rows, _g, _lnfw, _lnfb, NormEps);
+
+        // ---- heads: gather every sequence's level rows, one Linear + argmax ----
+        // (the head reads the final LayerNorm output, exactly like DecodeLevel)
+        float[] levelRows = new float[batch * len * _g];
+        for (int i = 0; i < batch; i++)
+        {
+            s.HLn.AsSpan((i * t + _p) * _g, len * _g).CopyTo(levelRows.AsSpan(i * len * _g, len * _g));
+        }
+
+        float[] logits = new float[batch * len * _cb];
+        DenseOps.Linear(levelRows, batch * len, _g, _headW[levelIndex], _cb, _headB[levelIndex], logits);
+        int[] codes = new int[batch * len];
+        DenseOps.ArgMaxRows(logits, batch * len, _cb, codes);
+
+        // Soft expectations mirror SoftEmbedding row-wise: softmax(logits / T) @ E_level.
+        float[] scaled = new float[logits.Length];
+        for (int i = 0; i < logits.Length; i++)
+        {
+            scaled[i] = logits[i] / SoftTemperature;
+        }
+
+        float[] probs = new float[logits.Length];
+        ActivationOps.SoftmaxRows(scaled, probs, batch * len, _cb);
+        float[] softFlat = new float[batch * len * _c];
+        DenseOps.MatMul(probs, batch * len, _cb, _embW[levelIndex], _c, softFlat);
+
+        var codesOut = new int[batch][];
+        var softOut = new float[batch][];
+        for (int i = 0; i < batch; i++)
+        {
+            codesOut[i] = codes.AsSpan(i * len, len).ToArray();
+            softOut[i] = softFlat.AsSpan(i * len * _c, len * _c).ToArray();
+        }
+
+        return new NcmLevelDecodeBatch(codesOut, softOut);
     }
 
     /// <summary>
@@ -502,6 +689,74 @@ public sealed class NextConceptTransformer
         }
     }
 
+    /// <summary>
+    /// Batched mirror of <see cref="RunBlocks"/>: the row-major layers (LN, QKV,
+    /// c_proj, MLP) run over all batch rows in single GEMMs, while attention
+    /// runs per (sequence, head) pair — sequences never mix (the mask is
+    /// identical for every sequence). Bitwise identical to per-sequence
+    /// RunBlocks because every dot product keeps its accumulation order.
+    /// </summary>
+    private void RunBlocksBatched(float[] h, int rows, int t, Scratch s, int batch)
+    {
+        for (int b = 0; b < _nl; b++)
+        {
+            // ---- attention sub-layer: LN + QKV over all rows, then per (seq, head) ----
+            NormOps.LayerNorm(h, s.Ln1, rows, _g, _ln1w[b], _ln1b[b], NormEps);
+            DenseOps.Linear(s.Ln1, rows, _g, _qkvW[b], 3 * _g, _qkvB[b], s.Qkv);
+            for (int seq = 0; seq < batch; seq++)
+            {
+                int seqBase = seq * t;
+                for (int head = 0; head < _nh; head++)
+                {
+                    int qOff = head * _hd;
+                    int kOff = _g + head * _hd;
+                    int vOff = 2 * _g + head * _hd;
+                    for (int r = 0; r < t; r++)
+                    {
+                        int src = (seqBase + r) * 3 * _g;
+                        s.Qkv.AsSpan(src + qOff, _hd).CopyTo(s.Qh.AsSpan(r * _hd, _hd));
+                        s.Qkv.AsSpan(src + kOff, _hd).CopyTo(s.Kh.AsSpan(r * _hd, _hd));
+                        s.Qkv.AsSpan(src + vOff, _hd).CopyTo(s.Vh.AsSpan(r * _hd, _hd));
+                    }
+
+                    NormOps.RmsNorm(s.Qh, s.Qn, t, _hd, _qnW[b], NormEps);
+                    NormOps.RmsNorm(s.Kh, s.Kn, t, _hd, _knW[b], NormEps);
+                    RopeOps.Apply(s.Qn, t, _hd, s.Cos, s.Sin, s.QRot);
+                    RopeOps.Apply(s.Kn, t, _hd, s.Cos, s.Sin, s.KRot);
+
+                    DenseOps.MatMulTransposedB(s.QRot, t, _hd, s.KRot, t, s.Scores);
+                    for (int i = 0; i < t * t; i++)
+                    {
+                        s.Scores[i] = s.Scores[i] * _attnScale + s.Mask[i];
+                    }
+
+                    ActivationOps.SoftmaxRows(s.Scores, s.Probs, t, t);
+                    DenseOps.MatMul(s.Probs, t, t, s.Vh, _hd, s.VOut);
+                    for (int r = 0; r < t; r++)
+                    {
+                        s.VOut.AsSpan(r * _hd, _hd).CopyTo(s.AttnOut.AsSpan((seqBase + r) * _g + qOff, _hd));
+                    }
+                }
+            }
+
+            DenseOps.Linear(s.AttnOut, rows, _g, _cpW[b], _g, _cpB[b], s.MlpOut);
+            for (int i = 0; i < rows * _g; i++)
+            {
+                h[i] += s.MlpOut[i];
+            }
+
+            // ---- MLP sub-layer: LN -> fc -> exact GELU -> proj -> residual ----
+            NormOps.LayerNorm(h, s.Ln2, rows, _g, _ln2w[b], _ln2b[b], NormEps);
+            DenseOps.Linear(s.Ln2, rows, _g, _fcW[b], _m, _fcB[b], s.Fc);
+            ActivationOps.Gelu(s.Fc, s.GeluOut);
+            DenseOps.Linear(s.GeluOut, rows, _m, _mpW[b], _g, _mpB[b], s.MlpOut);
+            for (int i = 0; i < rows * _g; i++)
+            {
+                h[i] += s.MlpOut[i];
+            }
+        }
+    }
+
     private void BuildLevelRope(Scratch s, int t, int levelLen)
     {
         // Additive attention mask: prefix rows may not see level columns (-inf);
@@ -614,24 +869,29 @@ public sealed class NextConceptTransformer
         return map;
     }
 
-    /// <summary>Per-call scratch buffers (generation holds no shared state).</summary>
+    /// <summary>
+    /// Per-call scratch buffers (generation holds no shared state). The optional
+    /// batch parameter scales the row-major buffers for batched decodes; the
+    /// attention pair buffers stay single-sequence sized.
+    /// </summary>
     private sealed class Scratch
     {
         public readonly float[] H, HLn, Ln1, Ln2, Qkv, AttnOut, MlpOut, Fc, GeluOut;
         public readonly float[] Scores, Probs, Mask, Cos, Sin, PhiConv;
         public readonly float[] Qh, Kh, Vh, Qn, Kn, QRot, KRot, VOut;
 
-        public Scratch(int tMax, int g, int hd, int m, int l, int c)
+        public Scratch(int tMax, int g, int hd, int m, int l, int c, int batch = 1)
         {
-            H = new float[tMax * g];
-            HLn = new float[tMax * g];
-            Ln1 = new float[tMax * g];
-            Ln2 = new float[tMax * g];
-            Qkv = new float[tMax * 3 * g];
-            AttnOut = new float[tMax * g];
-            MlpOut = new float[tMax * g];
-            Fc = new float[tMax * m];
-            GeluOut = new float[tMax * m];
+            int rows = tMax * batch;
+            H = new float[rows * g];
+            HLn = new float[rows * g];
+            Ln1 = new float[rows * g];
+            Ln2 = new float[rows * g];
+            Qkv = new float[rows * 3 * g];
+            AttnOut = new float[rows * g];
+            MlpOut = new float[rows * g];
+            Fc = new float[rows * m];
+            GeluOut = new float[rows * m];
             Scores = new float[tMax * tMax];
             Probs = new float[tMax * tMax];
             Mask = new float[tMax * tMax];
