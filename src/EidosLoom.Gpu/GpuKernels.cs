@@ -8,7 +8,8 @@ namespace EidosLoom.Gpu;
 /// nothing native is bundled and no CUDA toolkit is required. Phase 2 (chunk H) adds the
 /// shared-memory tiled variant: 32x32 block tiles, 2x2 outputs per thread, K stepped by 16 —
 /// the structure that makes GPU offload beat the CPU backend instead of regressing against
-/// it. Batching and model-level integration land with G3.
+/// it. Phase 2b (chunk J) adds the strided-batched variant (grid-z batch index, strides
+/// derived in-kernel): the layout the engine's batched decode already produces.
 /// </summary>
 public static class GpuKernels
 {
@@ -59,7 +60,32 @@ public static class GpuKernels
         LaunchSgemm(context, context.SgemmFunctionTiled, a, b, c, m, n, k, gridX, gridY);
     }
 
-    private static void Validate(GpuComputeContext context, GpuBuffer a, GpuBuffer b, GpuBuffer c, int m, int n, int k)
+    /// <summary>
+    /// C[M,N] = A[M,K] · B[K,N] for `batch` independent matrices packed
+    /// contiguously (A [batch,M,K], B [batch,K,N], C [batch,M,N], row-major
+    /// fp32) — the layout the engine's batched decode already produces. The
+    /// tiled kernel with a grid-z batch index; strides are computed in-kernel
+    /// from M/N/K, so the parameter layout matches the single GEMM. Same
+    /// asynchronous contract as <see cref="SgemmF32Nn"/>.
+    /// </summary>
+    public static unsafe void SgemmF32NnBatched(
+        GpuComputeContext context, GpuBuffer a, GpuBuffer b, GpuBuffer c,
+        int m, int n, int k, int batch)
+    {
+        Validate(context, a, b, c, m, n, k, batch);
+        long total = (long)m * n * batch;
+        if (total == 0)
+        {
+            return;
+        }
+
+        context.Bind();
+        int gridX = (n + TileSize - 1) / TileSize;
+        int gridY = (m + TileSize - 1) / TileSize;
+        LaunchSgemm(context, context.SgemmFunctionBatched, a, b, c, m, n, k, gridX, gridY, batch);
+    }
+
+    private static void Validate(GpuComputeContext context, GpuBuffer a, GpuBuffer b, GpuBuffer c, int m, int n, int k, int batch = 1)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(a);
@@ -70,7 +96,12 @@ public static class GpuKernels
             throw new ArgumentOutOfRangeException(nameof(m), "GEMM dimensions must be positive");
         }
 
-        if (a.LengthBytes < (long)m * k * 4 || b.LengthBytes < (long)k * n * 4 || c.LengthBytes < (long)m * n * 4)
+        if (batch <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(batch), "batch must be positive");
+        }
+
+        if (a.LengthBytes < (long)m * k * batch * 4 || b.LengthBytes < (long)k * n * batch * 4 || c.LengthBytes < (long)m * n * batch * 4)
         {
             throw new ArgumentException("a GPU buffer is too small for the requested GEMM dimensions");
         }
@@ -78,7 +109,7 @@ public static class GpuKernels
 
     private static unsafe void LaunchSgemm(
         GpuComputeContext context, UIntPtr function, GpuBuffer a, GpuBuffer b, GpuBuffer c,
-        int m, int n, int k, int gridX, int gridY)
+        int m, int n, int k, int gridX, int gridY, int gridZ = 1)
     {
         // Kernel parameters live in stack memory; kernelParams points at each value.
         Span<byte> storage = stackalloc byte[48];
@@ -103,7 +134,7 @@ public static class GpuKernels
 
             int status = context.Api.LaunchKernel(
                 function,
-                (uint)gridX, (uint)gridY, 1,
+                (uint)gridX, (uint)gridY, (uint)gridZ,
                 ThreadsPerBlock, 1, 1,
                 0, UIntPtr.Zero,
                 (IntPtr)pointersPin, IntPtr.Zero);

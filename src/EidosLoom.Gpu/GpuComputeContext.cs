@@ -16,6 +16,7 @@ public sealed class GpuComputeContext : IDisposable
     private readonly UIntPtr _context;
     private readonly Lazy<UIntPtr> _sgemmFunction;
     private readonly Lazy<UIntPtr> _sgemmFunctionTiled;
+    private readonly Lazy<UIntPtr> _sgemmFunctionBatched;
     private bool _disposed;
 
     /// <summary>Vendor of the runtime backing this context.</summary>
@@ -40,6 +41,9 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _sgemmFunctionTiled = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.SgemmF32NnTiled, "sgemm_f32_nn_tiled"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _sgemmFunctionBatched = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.SgemmF32NnBatched, "sgemm_f32_nn_batched"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -128,6 +132,8 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr SgemmFunction => _sgemmFunction.Value;
 
     internal UIntPtr SgemmFunctionTiled => _sgemmFunctionTiled.Value;
+
+    internal UIntPtr SgemmFunctionBatched => _sgemmFunctionBatched.Value;
 
     private UIntPtr LoadFunction(string ptx, string functionName)
     {
