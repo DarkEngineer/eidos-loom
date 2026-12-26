@@ -9,14 +9,15 @@ namespace EidosLoom.Tests;
 /// Phase 5 validation ladder, rungs 2-3: the transcribed model must reproduce the
 /// committed torch reference fixtures for the sudoku-easy checkpoint — per-level
 /// generator logits within fp32 tolerance and exact greedy codes. Rung 4 (final
-/// grid) needs the vocoder decoder and lands with the engine adapters.
+/// grid) lands in NcmDecoderTests (chunk D).
 ///
 /// Weights are local-only (gitignored, regenerable via tools/convert_weights.py):
 /// EIDOSLOOM_NCM_DIR or ~/.hermes/models/ncm/sudoku-easy. Facts pass trivially
 /// when the weights are absent so the suite stays portable; on the dev machine
 /// they exercise the full 12-level greedy generation.
 /// </summary>
-public sealed class NcmModelGenerationTests : IClassFixture<NcmGenerationFixture>
+[Collection("Ncm")]
+public sealed class NcmModelGenerationTests
 {
     // fp32 accumulation-order drift vs torch (different GEMM blocking) plus the
     // fixture's 7-significant-digit rounding. Codes (the hard gate) are exact.
@@ -126,6 +127,12 @@ public sealed class NcmGenerationFixture
     public int[][]? ReferenceCodesPerLevel { get; }
     public double[][][]? ReferenceLogits { get; }
     public float[]? ReferenceZhats { get; }
+    public int[]? ReferenceTokens { get; }
+    public string? ReferenceGrid { get; }
+    public TrajectoryEntry[]? ReferenceTrajectory { get; }
+
+    /// <summary>One decoded trajectory level: raw token ids + its text.</summary>
+    public sealed record TrajectoryEntry(int[] RawIds, string Text);
 
     public NcmGenerationFixture()
     {
@@ -148,7 +155,11 @@ public sealed class NcmGenerationFixture
         string metaPath = Path.Combine(fixturesDir, "reference_meta.json");
         string codesPath = Path.Combine(fixturesDir, "reference_codes.json");
         string logitsPath = Path.Combine(fixturesDir, "reference_logits.json");
-        if (!File.Exists(metaPath) || !File.Exists(codesPath) || !File.Exists(logitsPath))
+        string tokensPath = Path.Combine(fixturesDir, "reference_tokens.json");
+        string gridPath = Path.Combine(fixturesDir, "reference_grid.txt");
+        string trajectoryPath = Path.Combine(fixturesDir, "reference_trajectory.json");
+        if (!File.Exists(metaPath) || !File.Exists(codesPath) || !File.Exists(logitsPath)
+            || !File.Exists(tokensPath) || !File.Exists(gridPath) || !File.Exists(trajectoryPath))
         {
             throw new FileNotFoundException(
                 "reference fixtures missing — regenerate with tools/dump_reference.py");
@@ -189,6 +200,23 @@ public sealed class NcmGenerationFixture
                     }
                 }
             }
+        }
+
+        using (JsonDocument tokensDoc = JsonDocument.Parse(File.ReadAllText(tokensPath)))
+        {
+            ReferenceTokens = tokensDoc.RootElement.GetProperty("tokens")
+                .EnumerateArray().Select(e => e.GetInt32()).ToArray();
+        }
+
+        ReferenceGrid = File.ReadAllText(gridPath).Trim();
+
+        using (JsonDocument trajectoryDoc = JsonDocument.Parse(File.ReadAllText(trajectoryPath)))
+        {
+            ReferenceTrajectory = trajectoryDoc.RootElement.EnumerateArray()
+                .Select(e => new TrajectoryEntry(
+                    e.GetProperty("raw_ids").EnumerateArray().Select(x => x.GetInt32()).ToArray(),
+                    e.GetProperty("text").GetString()!))
+                .ToArray();
         }
 
         string zhatsPath = Path.Combine(fixturesDir, "reference_zhats.bin");
