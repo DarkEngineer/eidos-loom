@@ -529,6 +529,182 @@ public class GpuKernelTests
         }
     }
 
+    // ---- Chunk L (G3 phase 3b): the remaining pointwise/reduction kernels ----
+    // Embedding (gather), rotary position embedding (table-driven rotation), and
+    // per-row argmax (first-max tie semantics) — the last non-GEMM, non-conv ops
+    // the decode ladder needs. Each fact runs the GPU kernel against the managed
+    // CPU kernel (DenseOps / RopeOps, the torch-validated backend) on identical input.
+
+    [Fact]
+    public void EmbeddingF32_MatchesManagedKernel_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            const int vocab = 16;
+            const int dim = 64;
+            const int outRows = 7;
+
+            float[] table = DeterministicMatrix(vocab * dim, seed: 61);
+            float[] idf = DeterministicMatrix(outRows, seed: 67);
+            int[] ids = new int[outRows];
+            for (int i = 0; i < outRows; i++)
+            {
+                ids[i] = (int)(idf[i] * vocab);   // [0,1) * vocab -> [0,vocab)
+            }
+
+            float[] expected = new float[outRows * dim];
+            DenseOps.Embedding(table, vocab, dim, ids, expected);
+
+            // ids are int32; the buffer memcpy is byte-level, so bit-cast for transport.
+            float[] idsAsFloat = new float[outRows];
+            for (int i = 0; i < outRows; i++)
+            {
+                idsAsFloat[i] = BitConverter.Int32BitsToSingle(ids[i]);
+            }
+
+            using GpuBuffer deviceTable = GpuBuffer.Allocate(context, vocab * dim);
+            using GpuBuffer deviceIds = GpuBuffer.Allocate(context, outRows);
+            using GpuBuffer deviceY = GpuBuffer.Allocate(context, outRows * dim);
+            deviceTable.UploadFrom(table);
+            deviceIds.UploadFrom(idsAsFloat);
+
+            GpuTensorOps.EmbeddingF32(context, deviceTable, deviceIds, deviceY, outRows, dim);
+            context.Synchronize();
+
+            float[] actual = new float[outRows * dim];
+            deviceY.DownloadTo(actual);
+
+            double maxDiff = 0;
+            for (int i = 0; i < actual.Length; i++)
+            {
+                maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+            }
+
+            // A gather is a pure copy — expect it effectively exact.
+            Assert.True(maxDiff < 1.0e-6, $"Embedding max abs diff {maxDiff:E2} exceeds 1e-6 (a gather must be exact)");
+        }
+    }
+
+    [Fact]
+    public void RopeApplyF32_MatchesManagedKernel_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            // head_dim=64 is the qk-norm shape; 128 exercises a wider half. Positions
+            // are 0..rows-1 (a level's fixed positions), rope base 10000 like the checkpoint.
+            (int rows, int headDim)[] shapes = { (6, 64), (2, 128) };
+
+            foreach ((int rows, int headDim) in shapes)
+            {
+                int[] positions = new int[rows];
+                for (int t = 0; t < rows; t++)
+                {
+                    positions[t] = t;
+                }
+
+                float[] cos = new float[rows * headDim];
+                float[] sin = new float[rows * headDim];
+                RopeOps.BuildTables(positions, headDim, 10000f, cos, sin);
+
+                float[] x = DeterministicMatrix(rows * headDim, seed: (uint)(71 + headDim));
+                float[] expected = new float[rows * headDim];
+                RopeOps.Apply(x, rows, headDim, cos, sin, expected);
+
+                using GpuBuffer deviceX = GpuBuffer.Allocate(context, rows * headDim);
+                using GpuBuffer deviceCos = GpuBuffer.Allocate(context, rows * headDim);
+                using GpuBuffer deviceSin = GpuBuffer.Allocate(context, rows * headDim);
+                using GpuBuffer deviceY = GpuBuffer.Allocate(context, rows * headDim);
+                deviceX.UploadFrom(x);
+                deviceCos.UploadFrom(cos);
+                deviceSin.UploadFrom(sin);
+
+                GpuTensorOps.RopeApplyF32(context, deviceX, deviceCos, deviceSin, deviceY, rows, headDim);
+                context.Synchronize();
+
+                float[] actual = new float[rows * headDim];
+                deviceY.DownloadTo(actual);
+
+                double maxDiff = 0;
+                for (int i = 0; i < actual.Length; i++)
+                {
+                    maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+                }
+
+                Assert.True(maxDiff < 1.0e-2, $"Rope (rows={rows}, headDim={headDim}) max abs diff {maxDiff:E2} exceeds 1e-2");
+            }
+        }
+    }
+
+    [Fact]
+    public void ArgMaxRowsF32_MatchesManagedKernel_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            // dim=16 is the logit shape; dim=300 exceeds blockDim so threads stride.
+            // Each row gets a planted tie (two entries at 2.0, above the [0,1) noise)
+            // so first-max tie semantics are exercised deterministically.
+            (int rows, int dim)[] shapes = { (5, 16), (2, 300) };
+
+            foreach ((int rows, int dim) in shapes)
+            {
+                float[] x = DeterministicMatrix(rows * dim, seed: (uint)(73 + dim));
+                const int tieA = 3;
+                const int tieB = 11;
+                for (int r = 0; r < rows; r++)
+                {
+                    x[r * dim + tieA] = 2.0f;
+                    x[r * dim + tieB] = 2.0f;
+                }
+
+                int[] expected = new int[rows];
+                DenseOps.ArgMaxRows(x, rows, dim, expected);
+
+                using GpuBuffer deviceX = GpuBuffer.Allocate(context, rows * dim);
+                using GpuBuffer deviceOut = GpuBuffer.Allocate(context, rows);
+                deviceX.UploadFrom(x);
+
+                GpuTensorOps.ArgMaxRowsF32(context, deviceX, deviceOut, rows, dim);
+                context.Synchronize();
+
+                float[] raw = new float[rows];
+                deviceOut.DownloadTo(raw);
+                int[] actual = new int[rows];
+                for (int r = 0; r < rows; r++)
+                {
+                    actual[r] = BitConverter.SingleToInt32Bits(raw[r]);
+                }
+
+                for (int r = 0; r < rows; r++)
+                {
+                    // Indices must match exactly (first-max: the planted tie at 3 and 11
+                    // resolves to 3 on both sides).
+                    Assert.Equal(expected[r], actual[r]);
+                }
+            }
+        }
+    }
+
     private static float[] DeterministicMatrix(int count, uint seed)
     {
         float[] matrix = new float[count];
