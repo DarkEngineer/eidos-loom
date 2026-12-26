@@ -151,8 +151,10 @@ public sealed class RocmRuntime : IGpuRuntime
         try
         {
             IntPtr pointer = pinned.AddrOfPinnedObject();
+            // No length argument: stop at the driver's NUL terminator instead of
+            // carrying the fixed buffer's trailing zeros into the name.
             return getName(pointer, MaxNameLength, device) == HipSuccess
-                ? Marshal.PtrToStringAnsi(pointer, MaxNameLength)
+                ? Marshal.PtrToStringAnsi(pointer)
                 : null;
         }
         finally
