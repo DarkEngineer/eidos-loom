@@ -25,7 +25,7 @@ Per the paper: 21× faster than the strongest diffusion baseline on LM1B, 10× o
 
 Important architectural detail from the paper (§3.3): the decoder maps **any** reconstruction ẑ⁽ᵏ⁾ to token distributions (nested-dropout training teaches it partial reconstructions) — intermediate level previews (`LevelDraft`) are therefore a first-class scenario, not a workaround.
 
-## Status: Phases 0–3 complete
+## Status: Phases 0–3 complete · Phase 4 engine-side slice done
 
 - **Contracts** (`src/EidosLoom.Engine/Contracts/`): `IConceptGenerator`, `IResidualReconstruction`, `ITextDecoder` — the orchestration layer is separated from the compute backend.
 - **Config** (`Model/NcmModelConfig`): K, ℓ_k, |V_k|, d with full validation (ℓ strictly increasing, sizes positive).
@@ -33,6 +33,7 @@ Important architectural detail from the paper (§3.3): the decoder maps **any** 
 - **Simulated backend** (`Backends/Simulated/`): deterministic reference for end-to-end runs without weights (tests + demo). Production ONNX backend from HF weights — follow-up.
 - **Phase 2 — memory & batching** (`Buffers/`, `Scheduling/`): `BufferPool<T>` (length-keyed, metrics, thread-safe), `LengthBuckets` (fixed target-length ladder), `LevelSyncScheduler` (level-synchronous waves grouped by bucket × level, one batched backend call per chunk via `ILevelBatchedGenerator`, pooled state buffers with a leak-free lifecycle, output trimming to the requested length), pooled reconstruction (`UpdatePooled` + `CreateBorrowed`).
 - **Phase 3 — metrics & benchmarks** (`Metrics/`, `benchmarks/EidosLoom.Benchmarks/`): `RunRecorder` (p50/p95/p99 over NFE, TTFC, total time and the generator/reconstruction/decoder breakdown), `EngineMeter` (`System.Diagnostics.Metrics`), BenchmarkDotNet harness (generation length matrix, scheduler batching, pooled-vs-immutable reconstruction). Results and methodology: [`docs/benchmarks.md`](docs/benchmarks.md).
+- **Phase 4 (engine-side) — ablations** ([`docs/ablations.md`](docs/ablations.md)): variable-length padding/bucketing overhead (up to +79% wall time at 71% padding — mitigation: denser ladder or scheduler bypass), mixed-batch fragmentation (≈ +10% per request), structural NCM-vs-NTP comparison (K vs L generator calls: 32–128× fewer NFE) and proposed go/no-go criteria. Quantization ablations and real NTP/quality gates are blocked on the ONNX backend.
 - **Tests**: 79 unit tests (xUnit, .NET 11).
 
 ### Thread safety
@@ -45,11 +46,12 @@ A single `LevelwiseGenerator` instance (and the simulated backends) can be share
 dotnet test                                       # 79 tests
 dotnet run --project samples/EidosLoom.Sample     # demo: level previews + 4 parallel sessions + scheduler
 dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks -- --stats   # p50/p95/p99 metrics demo
+dotnet run -c Release --project benchmarks/EidosLoom.Benchmarks -- --job Short --filter '*'   # full benchmark matrix (26 cases)
 ```
 
-## Roadmap (Phase 4 of the plan)
+## Roadmap (remaining)
 
-- **Phase 4** — ablations: separate quantization of the generator vs the frozen VQ/decoder, variable-length response overhead, go/no-go decision vs mature NTP engines (incl. the NTP baseline comparison for the Phase 3 metric matrix).
+- **Phase 4 completion** — separate quantization ablation (generator vs frozen VQ/decoder), real NTP latency + quality gates, peak VRAM; go/no-go criteria proposed in [`docs/ablations.md`](docs/ablations.md). All of these require the ONNX backend + HF weights.
 - **Production backend** — export `tokenizer.pt` / `generator.pt` from HF weights to ONNX Runtime; the contracts are already prepared for it. Batching gains measured with the simulated backend are small by construction (~5%) — they become dominant with a real transformer backend; peak VRAM is measurable only there.
 
 ## Sources
