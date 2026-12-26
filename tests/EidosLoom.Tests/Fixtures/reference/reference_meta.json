@@ -1,0 +1,339 @@
+{
+ "source": {
+  "config": "/home/hermes/.hermes/ncm-ref/config/eval/sudoku-easy.yaml",
+  "reference_repo": "/home/hermes/.hermes/ncm-ref",
+  "weights": "/home/hermes/.hermes/models/ncm/sudoku-easy",
+  "puzzles": "/home/hermes/.hermes/models/ncm/data/sudoku-easy/puzzles.pickle",
+  "torch": "2.16.0+cpu",
+  "device": "cpu",
+  "dtype": "float32",
+  "threads": 1
+ },
+ "selection": {
+  "seed": 3,
+  "samples": 1,
+  "dataset_indices": [
+   487
+  ]
+ },
+ "prompt": {
+  "token_ids": [
+   11,
+   0,
+   8,
+   0,
+   0,
+   2,
+   1,
+   0,
+   4,
+   6,
+   10,
+   5,
+   7,
+   0,
+   3,
+   9,
+   6,
+   0,
+   0,
+   8,
+   10,
+   0,
+   2,
+   6,
+   0,
+   5,
+   0,
+   7,
+   0,
+   0,
+   10,
+   0,
+   0,
+   2,
+   6,
+   0,
+   9,
+   0,
+   0,
+   1,
+   10,
+   0,
+   1,
+   8,
+   0,
+   4,
+   7,
+   9,
+   0,
+   2,
+   10,
+   4,
+   0,
+   9,
+   0,
+   8,
+   0,
+   3,
+   0,
+   0,
+   10,
+   0,
+   9,
+   0,
+   4,
+   0,
+   0,
+   2,
+   0,
+   0,
+   10,
+   0,
+   0,
+   0,
+   2,
+   7,
+   0,
+   0,
+   9,
+   0,
+   10,
+   0,
+   4,
+   0,
+   9,
+   6,
+   3,
+   0,
+   0,
+   7,
+   11
+  ]
+ },
+ "prefix_ids": [
+  11,
+  0,
+  8,
+  0,
+  0,
+  2,
+  1,
+  0,
+  4,
+  6,
+  10,
+  5,
+  7,
+  0,
+  3,
+  9,
+  6,
+  0,
+  0,
+  8,
+  10,
+  0,
+  2,
+  6,
+  0,
+  5,
+  0,
+  7,
+  0,
+  0,
+  10,
+  0,
+  0,
+  2,
+  6,
+  0,
+  9,
+  0,
+  0,
+  1,
+  10,
+  0,
+  1,
+  8,
+  0,
+  4,
+  7,
+  9,
+  0,
+  2,
+  10,
+  4,
+  0,
+  9,
+  0,
+  8,
+  0,
+  3,
+  0,
+  0,
+  10,
+  0,
+  9,
+  0,
+  4,
+  0,
+  0,
+  2,
+  0,
+  0,
+  10,
+  0,
+  0,
+  0,
+  2,
+  7,
+  0,
+  0,
+  9,
+  0,
+  10,
+  0,
+  4,
+  0,
+  9,
+  6,
+  3,
+  0,
+  0,
+  7,
+  11
+ ],
+ "prefix_len": 91,
+ "levels": [
+  1,
+  2,
+  4,
+  6,
+  9,
+  13,
+  18,
+  26,
+  37,
+  50,
+  67,
+  89
+ ],
+ "embed_dim": 256,
+ "context_length": 89,
+ "sampling": {
+  "temperature": 0.0,
+  "top_k": 0,
+  "top_p": 1.0,
+  "cfg_scale": 0.0,
+  "cfg_null_eos": null,
+  "soft_decisions": true,
+  "soft_temperature": 4.0,
+  "use_kv_cache": false,
+  "return_latent": true,
+  "return_trajectory": true
+ },
+ "kv_cache_codes_identical": true,
+ "kv_cache_max_latent_delta": 9.5367431640625e-07,
+ "hard_vs_soft_code_diff": 27,
+ "x_shapes": [
+  {
+   "level": 0,
+   "shape": [
+    1,
+    2,
+    256
+   ]
+  },
+  {
+   "level": 1,
+   "shape": [
+    1,
+    4,
+    256
+   ]
+  },
+  {
+   "level": 2,
+   "shape": [
+    1,
+    6,
+    256
+   ]
+  },
+  {
+   "level": 3,
+   "shape": [
+    1,
+    9,
+    256
+   ]
+  },
+  {
+   "level": 4,
+   "shape": [
+    1,
+    13,
+    256
+   ]
+  },
+  {
+   "level": 5,
+   "shape": [
+    1,
+    18,
+    256
+   ]
+  },
+  {
+   "level": 6,
+   "shape": [
+    1,
+    26,
+    256
+   ]
+  },
+  {
+   "level": 7,
+   "shape": [
+    1,
+    37,
+    256
+   ]
+  },
+  {
+   "level": 8,
+   "shape": [
+    1,
+    50,
+    256
+   ]
+  },
+  {
+   "level": 9,
+   "shape": [
+    1,
+    67,
+    256
+   ]
+  },
+  {
+   "level": 10,
+   "shape": [
+    1,
+    89,
+    256
+   ]
+  },
+  {
+   "level": 11,
+   "shape": [
+    1,
+    89,
+    256
+   ]
+  }
+ ],
+ "zhats_sha256": "6f4c241ea3d38df32e2e46c9e2578f60c541cf914e481e1d0666ba3ae6e915e3",
+ "x_sha256": "3a3000f191193a1b65c063bb610a36eb6931ed4fadf2000bf9ab7394f22501a0"
+}

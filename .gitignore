@@ -60,6 +60,9 @@ dlldata.c
 # Benchmark Results
 BenchmarkDotNet.Artifacts/
 
+# Local-only reference fixtures (regenerate with tools/dump_reference.py)
+tests/EidosLoom.Tests/Fixtures/reference/*.bin
+
 # .NET
 project.lock.json
 project.fragment.lock.json
