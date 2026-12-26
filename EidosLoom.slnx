@@ -1,4 +1,7 @@
 <Solution>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/EidosLoom.Benchmarks/EidosLoom.Benchmarks.csproj" />
+  </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/EidosLoom.Sample/EidosLoom.Sample.csproj" />
   </Folder>
