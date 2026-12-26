@@ -62,6 +62,22 @@ In .NET this means building a **multi-level inference engine** (*level-by-level 
   * **Separate per-component quantization:** check the impact of reduced precision independently for the generator (Transformer) and the frozen VQ/decoder — quantization errors in codebooks can significantly degrade reconstruction quality.
   * **Variable-length response analysis:** measure padding/bucketing overhead for typical length distributions in the target application.
   * **Production decision:** compare the quality-to-latency ratio (TTFC, total latency) and maintenance complexity against mature NTP engines (possibly with *speculative decoding*).
+* **Status (2026-12-26):** engine-side slice complete — variable-length overhead, mixed-batch fragmentation, structural NCM-vs-NTP NFE comparison and proposed go/no-go criteria in [`docs/ablations.md`](ablations.md). Quantization ablation, real NTP latency and quality gates require real weights (see Phase 5).
+
+### Phase 5: Production backend — pure-managed NCM models (no external runtime dependencies)
+* **Goal:** run real NCM checkpoints inside .NET with **zero external runtime dependencies** (decision 2026-12-26: no ONNX Runtime, no Python at runtime; ONNX remains a dev-time validation reference only).
+* **Weight pipeline (dev-time only):** convert HF `.pt` checkpoints (torch zip) once via `tools/` scripts into a flat managed binary format (JSON manifest + raw float buffers); the converter is a repo tool, never a runtime requirement. First target: `sudoku/easy` (~162 MB — the smallest complete tokenizer+generator pair; unconditional generation, no dataset needed).
+* **Managed transcription (TDD, validated against the Python reference):**
+  1. **Tensor kernel layer** — matmul, LayerNorm/RMSNorm, softmax, GELU, Conv1d(k=3), linear/area interpolation, RoPE, argmax; unit-tested against numpy fixtures. BCL-only (`System.Numerics.Tensors`, spans).
+  2. **Model layer** — `NextConceptTransformer` (8L×8H×512d, RoPE, block-diagonal attention, per-level heads, level-0 queries), `MultiscaleResidualVQ` (codebooks, upsample + Phi residual blend, `get_next_autoregressive_input`), VQ-VAE encoder/decoder.
+  3. **Backend adapters** — `IConceptGenerator` / `IResidualReconstruction` / `ITextDecoder` implementations + greedy/soft-decision sampling + sudoku pre-tokenizer map.
+  4. **Validation ladder** — ops vs numpy fixtures → per-level logits vs reference `generate()` → **exact code agreement** under greedy sampling → end-to-end grid equality; Python reference runs dev-time only.
+* **GPU path (planned, same constraint — pure managed):**
+  * **G1 (first):** CPU kernel layer with SIMD via `System.Numerics.Tensors` / hand-written `Span<T>` loops — the baseline every GPU kernel must beat.
+  * **G2:** CUDA via P/Invoke against the user-installed driver (`libcuda`/`nvcuda.dll`) — cuBLAS GEMM + custom kernels for attention/norms; no bundled binaries, driver is a platform prerequisite like an OS. Falls back to G1 when no CUDA device.
+  * **G3:** batched generation (scheduler × GPU) — level-synchronous waves become batched GEMMs; measure the Phase 2 batching machinery on real tensors.
+  * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization ablation.
+* **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this backend.
 
 ---
 
