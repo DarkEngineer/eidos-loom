@@ -963,12 +963,13 @@ OUT_DONE:
     add.u64 %rd4, %rd1, %rd3;
     ld.global.f32 %f1, [%rd4];      // x
 
-    abs.f32 %f2, %f1;               // ax = |x|
+    abs.f32 %f2, %f1;               // |x|
+    mul.f32 %f2, %f2, 0f3F3504F3;   // az = |x| * (1/sqrt(2)) — the erf argument magnitude
     mov.f32 %f3, 0f3F800000;        // sign = 1.0
     setp.lt.f32 %p2, %f1, 0f00000000;
     @%p2 mov.f32 %f3, 0fBF800000;   // sign = -1.0 when x < 0
 
-    // t = 1 / (1 + P*ax)
+    // t = 1 / (1 + P*az)
     mov.f32 %f16, 0f3EA7BA05;       // P
     mov.f32 %f17, 0f3F800000;       // 1.0
     fma.rn.f32 %f4, %f16, %f2, %f17;
@@ -986,12 +987,12 @@ OUT_DONE:
     fma.rn.f32 %f6, %f5, %f6, %f18;
     mul.f32 %f7, %f5, %f6;          // poly = t * h
 
-    // e = 1 - poly * exp(-ax*ax)
-    mul.f32 %f8, %f2, %f2;          // ax^2
-    neg.f32 %f8, %f8;               // -ax^2
+    // e = 1 - poly * exp(-az*az)
+    mul.f32 %f8, %f2, %f2;          // az^2
+    neg.f32 %f8, %f8;               // -az^2
     mov.f32 %f19, 0f3FB8AA3B;       // log2e
     mul.f32 %f8, %f8, %f19;
-    ex2.approx.f32 %f9, %f8;        // exp(-ax^2)
+    ex2.approx.f32 %f9, %f8;        // exp(-az^2)
     neg.f32 %f10, %f7;              // -poly
     fma.rn.f32 %f11, %f10, %f9, %f17;
 
