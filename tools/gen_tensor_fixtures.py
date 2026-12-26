@@ -192,4 +192,139 @@ out.append(section("InterpArea 4->2 D3",
     f"float[] x = {{ {flit(x43)} }};  // [4,3]",
     f"double[] expected = {{ {dlit(area42.flatten())} }};  // [2,3]"))
 
+# ---------------- Chunk B: RoPE ----------------
+
+# precompute_rope_cos_sin (fp64 reference): positions [0,1,2,91,92,322], head_dim 8, base 10000
+pos_rope = torch.tensor([0, 1, 2, 91, 92, 322], dtype=torch.float64)
+hd = 8
+half_hd = hd // 2
+inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half_hd, dtype=torch.float64) / half_hd))
+freqs = pos_rope[:, None] * inv_freq[None, :]
+cos_t = torch.cat([freqs.cos(), freqs.cos()], dim=-1)
+sin_t = torch.cat([freqs.sin(), freqs.sin()], dim=-1)
+out.append(section("RopeTables positions[0,1,2,91,92,322] headDim8 base10000",
+    f"double[] expectedCos = {{ {dlit(cos_t)} }};  // [6,8] row-major",
+    f"double[] expectedSin = {{ {dlit(sin_t)} }};  // [6,8]"))
+
+# apply_rotary_emb: x (2,8) seeded; row 0 uses table row 0 (pos 0), row 1 uses row 3 (pos 91)
+gr = torch.Generator().manual_seed(23)
+xr = torch.randn(2, 8, generator=gr, dtype=torch.float64).round(decimals=4)
+x1, x2 = xr[..., :half_hd], xr[..., half_hd:]
+rot = torch.cat([-x2, x1], dim=-1)
+sel_cos = cos_t[[0, 3], :]
+sel_sin = sin_t[[0, 3], :]
+rotated = xr * sel_cos + rot * sel_sin
+out.append(section("RopeApply 2x8 (table rows 0 and 3)",
+    f"float[] x = {{ {flit(xr)} }};  // [2,8]",
+    f"double[] expected = {{ {dlit(rotated.flatten())} }};"))
+
+# ---------------- Chunk B: Convolutions ----------------
+
+# Phi Conv1d same-length k=3 pad=1 with inC=outC=4, plus the (1-r)*h + r*conv(h) blend
+gc = torch.Generator().manual_seed(31)
+w_same = torch.randn(4, 4, 3, generator=gc, dtype=torch.float64).round(decimals=4)
+b_same = torch.randn(4, generator=gc, dtype=torch.float64).round(decimals=4)
+conv_same = torch.nn.Conv1d(4, 4, 3, padding=1)
+conv_same.weight.data = w_same
+conv_same.bias.data = b_same
+x_same = torch.randn(1, 4, 7, generator=gc, dtype=torch.float64).round(decimals=4)
+y_same = conv_same(x_same)  # (1,4,7)
+r_phi = 0.5
+y_blend = x_same * (1 - r_phi) + y_same * r_phi
+out.append(section("Conv1dSame k3 4ch L7 + Phi blend r=0.5",
+    f"float[] w = {{ {flit(w_same)} }};  // [4,4,3] = (outC,inC,k)",
+    f"float[] b = {{ {flit(b_same)} }};",
+    f"float[] x = {{ {flit(x_same[0].T)} }};  // (L=7, C=4) packed",
+    f"double[] expectedConv = {{ {dlit(y_same[0].T.flatten())} }};  // [7,4]",
+    f"double[] expectedBlend = {{ {dlit(y_blend[0].T.flatten())} }};  // [7,4]"))
+
+# Strided conv k=8 s=8: (1,3,24) -> (1,4,3)  (learned down pattern)
+gs = torch.Generator().manual_seed(37)
+w_str = torch.randn(4, 3, 8, generator=gs, dtype=torch.float64).round(decimals=4)
+b_str = torch.randn(4, generator=gs, dtype=torch.float64).round(decimals=4)
+conv_str = torch.nn.Conv1d(3, 4, 8, stride=8)
+conv_str.weight.data = w_str
+conv_str.bias.data = b_str
+x_str = torch.randn(1, 3, 24, generator=gs, dtype=torch.float64).round(decimals=4)
+y_str = conv_str(x_str)
+out.append(section("Conv1dStrided k8 s8 (1,3,24)->(1,4,3)",
+    f"float[] w = {{ {flit(w_str)} }};  // [4,3,8] (outC,inC,k)",
+    f"float[] b = {{ {flit(b_str)} }};",
+    f"float[] x = {{ {flit(x_str[0].T)} }};  // (24,3)",
+    f"double[] expected = {{ {dlit(y_str[0].T.flatten())} }};  // [3,4]"))
+
+# Transposed strided conv k=8 s=8: (1,3,3) -> (1,4,24)  (learned up pattern)
+gt = torch.Generator().manual_seed(41)
+w_tr = torch.randn(3, 4, 8, generator=gt, dtype=torch.float64).round(decimals=4)
+b_tr = torch.randn(4, generator=gt, dtype=torch.float64).round(decimals=4)
+conv_tr = torch.nn.ConvTranspose1d(3, 4, 8, stride=8)
+conv_tr.weight.data = w_tr
+conv_tr.bias.data = b_tr
+x_tr = torch.randn(1, 3, 3, generator=gt, dtype=torch.float64).round(decimals=4)
+y_tr = conv_tr(x_tr)
+out.append(section("ConvTranspose1dStrided k8 s8 (1,3,3)->(1,4,24)",
+    f"float[] w = {{ {flit(w_tr)} }};  // [3,4,8] = (inC,outC,k)",
+    f"float[] b = {{ {flit(b_tr)} }};",
+    f"float[] x = {{ {flit(x_tr[0].T)} }};  // (3,3)",
+    f"double[] expected = {{ {dlit(y_tr[0].T.flatten())} }};  // [24,4]"))
+
+# ---------------- Chunk B: Attention composition ----------------
+# Full per-block attention math at toy scale: c_attn -> split q/k/v -> qk RMSNorm ->
+# RoPE -> block-diagonal masked SDPA (default scale 1/sqrt(head_dim)) -> c_proj.
+
+ga = torch.Generator().manual_seed(43)
+T_att, C_att, H_att, HD_att = 6, 8, 2, 4
+w_ca = torch.randn(3 * C_att, C_att, generator=ga, dtype=torch.float64).round(decimals=4)
+b_ca = torch.randn(3 * C_att, generator=ga, dtype=torch.float64).round(decimals=4)
+w_cp = torch.randn(C_att, C_att, generator=ga, dtype=torch.float64).round(decimals=4)
+b_cp = torch.randn(C_att, generator=ga, dtype=torch.float64).round(decimals=4)
+q_n = 1 + 0.25 * torch.randn(HD_att, generator=ga, dtype=torch.float64).round(decimals=4)
+k_n = 1 + 0.25 * torch.randn(HD_att, generator=ga, dtype=torch.float64).round(decimals=4)
+x_att = torch.randn(1, T_att, C_att, generator=ga, dtype=torch.float64).round(decimals=4)
+
+qkv_att = torch.nn.functional.linear(x_att[0], w_ca, b_ca)  # (T, 24)
+q_att = qkv_att[:, :C_att].reshape(T_att, H_att, HD_att).transpose(0, 1)  # (H,T,HD)
+k_att = qkv_att[:, C_att:2 * C_att].reshape(T_att, H_att, HD_att).transpose(0, 1)
+v_att = qkv_att[:, 2 * C_att:].reshape(T_att, H_att, HD_att).transpose(0, 1)
+
+def _rms(x_, w_, eps=1e-6):
+    return x_ * torch.rsqrt(x_.pow(2).mean(-1, keepdim=True) + eps) * w_
+
+q_att = _rms(q_att, q_n)
+k_att = _rms(k_att, k_n)
+
+pos_att = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.float64)
+invf_att = 1.0 / (10000.0 ** (torch.arange(0, HD_att // 2, dtype=torch.float64) / (HD_att // 2)))
+fr_att = pos_att[:, None] * invf_att[None, :]
+cos_att = torch.cat([fr_att.cos(), fr_att.cos()], dim=-1)  # (6,4)
+sin_att = torch.cat([fr_att.sin(), fr_att.sin()], dim=-1)
+
+def _rope(x_, cos_, sin_):
+    h_ = x_.shape[-1] // 2
+    x1_, x2_ = x_[..., :h_], x_[..., h_:]
+    rot_ = torch.cat([-x2_, x1_], dim=-1)
+    return x_ * cos_ + rot_ * sin_
+
+q_att = _rope(q_att, cos_att, sin_att)
+k_att = _rope(k_att, cos_att, sin_att)
+
+mask_att = torch.full((T_att, T_att), float("-inf"), dtype=torch.float64)
+for b0 in range(0, T_att, 3):
+    mask_att[b0:b0 + 3, b0:b0 + 3] = 0.0
+
+outs_att = [torch.nn.functional.scaled_dot_product_attention(
+    q_att[h], k_att[h], v_att[h], attn_mask=mask_att) for h in range(H_att)]
+y_att = torch.stack(outs_att, dim=0).transpose(0, 1).reshape(T_att, C_att)  # (H,T,HD) -> (T,H,HD) -> (T,C)
+y_proj = torch.nn.functional.linear(y_att, w_cp, b_cp)
+
+out.append(section("Attention composition T6 C8 H2 HD4 block-diagonal",
+    f"float[] wCa = {{ {flit(w_ca)} }};  // [24,8] c_attn (out,in)",
+    f"float[] bCa = {{ {flit(b_ca)} }};",
+    f"float[] wCp = {{ {flit(w_cp)} }};  // [8,8] c_proj",
+    f"float[] bCp = {{ {flit(b_cp)} }};",
+    f"float[] qn = {{ {flit(q_n)} }};  // [4] RMSNorm weight",
+    f"float[] kn = {{ {flit(k_n)} }};",
+    f"float[] x = {{ {flit(x_att[0])} }};  // [6,8]",
+    f"double[] expected = {{ {dlit(y_proj.flatten())} }};  // [6,8] = 48 values"))
+
 print("\n".join(out))
