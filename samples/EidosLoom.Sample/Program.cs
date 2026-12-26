@@ -13,17 +13,23 @@ using EidosLoom.Model;
 // `--ncm [dir]` switches to the REAL engine: pure-managed transcribed NCM backends
 // on the sudoku/easy checkpoint (~162 MB, dev-time converted; tools/convert_weights.py).
 // `--gpu-info` prints detected GPU runtimes (CUDA + ROCm/HIP) and the fallback decision.
+// `--gpu-selftest [size]` runs the GPU SGEMM kernel against a CPU reference (chunk G).
 
 if (args.Contains("--gpu-info"))
 {
     RunGpuInfo();
-    return;
+    return 0;
+}
+
+if (args.Contains("--gpu-selftest"))
+{
+    return RunGpuSelfTest(args);
 }
 
 if (args.Contains("--ncm"))
 {
     await RunNcmDemoAsync(args);
-    return;
+    return 0;
 }
 
 var config = NcmModelConfig.Create(
@@ -123,6 +129,8 @@ for (int i = 0; i < batchResults.Count; i++)
     Console.WriteLine($"[req {i}] requested={requested,3} → tokens={r.Text.TokenIds.Count,3}, NFE={r.Stats.GeneratorCalls}, total={r.Stats.Total.TotalMilliseconds,6:F1} ms");
 }
 Console.WriteLine($"Pool: rents={statePool.TotalRents}, allocations={statePool.AllocatedBuffers}, active={statePool.ActiveBuffers} (all returned)");
+
+return 0;
 
 static string Truncate(string value, int max) => value.Length <= max ? value : value[..max] + "...";
 
@@ -226,4 +234,97 @@ static void RunGpuInfo()
 
     IGpuRuntime? preferred = GpuDetector.PreferredRuntime;
     Console.WriteLine($"Preferred runtime: {preferred?.Vendor.ToString() ?? "none"} (CUDA before ROCm; CPU fallback G1 otherwise).");
+}
+
+static int RunGpuSelfTest(string[] args)
+{
+    int size = 256;
+    string? last = args.Length > 0 ? args[^1] : null;
+    if (last is not null && int.TryParse(last, out int parsed) && parsed > 0)
+    {
+        size = parsed;
+    }
+
+    Console.WriteLine($"=== Eidos Loom — GPU kernel self-test (SGEMM fp32, {size}x{size}x{size}) ===");
+
+    GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+    if (context is null)
+    {
+        Console.WriteLine($"No usable compute context — {reason}");
+        Console.WriteLine("Kernel offload needs an NVIDIA driver (PTX JIT via nvcuda.dll/libcuda). The CPU backend (G1) stays in charge.");
+        return 0;
+    }
+
+    using (context)
+    {
+        Console.WriteLine($"Device: [{context.Vendor}] {context.Device.Name}, {context.Device.VramBytes / (1024.0 * 1024.0 * 1024.0):F1} GiB");
+
+        float[] a = DeterministicMatrix(size * size, seed: 0x5EED1);
+        float[] b = DeterministicMatrix(size * size, seed: 0xBEEF2);
+        float[] expected = NaiveSgemm(a, b, size, size, size);
+
+        using GpuBuffer deviceA = GpuBuffer.Allocate(context, size * size);
+        using GpuBuffer deviceB = GpuBuffer.Allocate(context, size * size);
+        using GpuBuffer deviceC = GpuBuffer.Allocate(context, size * size);
+
+        deviceA.UploadFrom(a);
+        deviceB.UploadFrom(b);
+
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        GpuKernels.SgemmF32Nn(context, deviceA, deviceB, deviceC, size, size, size);
+        context.Synchronize();
+        watch.Stop();
+
+        float[] actual = new float[size * size];
+        deviceC.DownloadTo(actual);
+
+        double maxDiff = 0;
+        for (int i = 0; i < actual.Length; i++)
+        {
+            maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+        }
+
+        double seconds = Math.Max(watch.Elapsed.TotalSeconds, 1e-9);
+        double gflops = 2.0 * size * size * size / seconds / 1.0e9;
+        bool pass = maxDiff < 1.0e-2;
+
+        Console.WriteLine($"Max |GPU - CPU reference| = {maxDiff:E3}  (tolerance 1e-2)");
+        Console.WriteLine($"Launch+sync: {watch.Elapsed.TotalMilliseconds:F2} ms — {gflops:F1} GFLOP/s");
+        Console.WriteLine(pass ? "SELFTEST PASS — GPU SGEMM matches the CPU reference." : "SELFTEST FAIL — outputs diverge.");
+        return pass ? 0 : 1;
+    }
+}
+
+static float[] DeterministicMatrix(int count, uint seed)
+{
+    float[] matrix = new float[count];
+    uint state = seed;
+    for (int i = 0; i < count; i++)
+    {
+        state = state * 1664525 + 1013904223;
+        matrix[i] = ((state >> 8) & 0xFFFFFF) / 16777216.0f;
+    }
+
+    return matrix;
+}
+
+/// <summary>Independent naive oracle (row-major): C = A·B.</summary>
+static float[] NaiveSgemm(ReadOnlySpan<float> a, ReadOnlySpan<float> b, int m, int n, int k)
+{
+    float[] c = new float[m * n];
+    for (int row = 0; row < m; row++)
+    {
+        for (int col = 0; col < n; col++)
+        {
+            float acc = 0f;
+            for (int t = 0; t < k; t++)
+            {
+                acc += a[row * k + t] * b[t * n + col];
+            }
+
+            c[row * n + col] = acc;
+        }
+    }
+
+    return c;
 }
