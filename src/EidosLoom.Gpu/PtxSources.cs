@@ -519,4 +519,495 @@ EXIT:
     ret;
 }
 """;
+
+    /// <summary>
+    /// ln_f32 — LayerNorm per row: y = (x - mean) / sqrt(var + eps) [* weight (+ bias)].
+    /// One block (256 threads) per row; a shared-memory tree reduction computes the row sum
+    /// then the sum of squared deviations; threads stride the row so any dim works. A null
+    /// weight/bias pointer means "no affine parameter". Parameters: pointers x, y, w, b (u64),
+    /// then dim (u32) and eps (f32). The bar.sync of each reduction round sits at the
+    /// reconvergence point so threads that skip the combine still reach the block barrier.
+    /// </summary>
+    public const string LnF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry ln_f32(
+    .param .u64 paramX,
+    .param .u64 paramY,
+    .param .u64 paramW,
+    .param .u64 paramB,
+    .param .u32 paramDim,
+    .param .f32 paramEps)
+{
+    .shared .align 4 .f32 red[256];
+
+    .reg .pred %p<8>;
+    .reg .u32  %r<24>;
+    .reg .f32  %f<24>;
+    .reg .u64  %rd<12>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramY];
+    ld.param.u64 %rd3, [paramW];
+    ld.param.u64 %rd4, [paramB];
+    ld.param.u32 %r1, [paramDim];
+    ld.param.f32 %f1, [paramEps];
+
+    mov.u32 %r2, %ctaid.x;          // row
+    mov.u32 %r3, %tid.x;            // 0..255
+    mul.lo.u32 %r4, %r2, %r1;       // row * dim
+    mov.u32 %r16, red;              // shared base
+    mov.u64 %rd9, 0;
+    setp.eq.u64 %p3, %rd3, %rd9;    // weight null?
+    setp.eq.u64 %p4, %rd4, %rd9;    // bias null?
+
+    // ---- phase 1: row sum ----
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r5, %r3;
+SUM_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra SUM_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    add.f32 %f2, %f2, %f3;
+    add.u32 %r5, %r5, 256;
+    bra SUM_LOOP;
+SUM_DONE:
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r8, %r16, %r7;
+    st.shared.f32 [%r8], %f2;
+    bar.sync 0;
+    mov.u32 %r9, 128;
+RED_SUM:
+    setp.ge.u32 %p2, %r3, %r9;
+    @%p2 bra RED_SUM_SKIP;
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r10, %r16, %r7;
+    add.u32 %r11, %r3, %r9;
+    shl.b32 %r12, %r11, 2;
+    add.u32 %r13, %r16, %r12;
+    ld.shared.f32 %f3, [%r10];
+    ld.shared.f32 %f4, [%r13];
+    add.f32 %f3, %f3, %f4;
+    st.shared.f32 [%r10], %f3;
+RED_SUM_SKIP:
+    bar.sync 0;
+    shr.u32 %r9, %r9, 1;
+    setp.gt.u32 %p5, %r9, 0;
+    @%p5 bra RED_SUM;
+    ld.shared.f32 %f5, [%r16];      // total sum
+    bar.sync 0;
+
+    cvt.rn.f32.u32 %f6, %r1;
+    div.rn.f32 %f7, %f5, %f6;       // mean
+
+    // ---- phase 2: sum of squared deviations ----
+    mov.f32 %f8, 0f00000000;
+    mov.u32 %r5, %r3;
+SQ_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra SQ_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f9, [%rd6];
+    sub.f32 %f10, %f9, %f7;
+    fma.rn.f32 %f8, %f10, %f10, %f8;
+    add.u32 %r5, %r5, 256;
+    bra SQ_LOOP;
+SQ_DONE:
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r8, %r16, %r7;
+    st.shared.f32 [%r8], %f8;
+    bar.sync 0;
+    mov.u32 %r9, 128;
+RED_SQ:
+    setp.ge.u32 %p2, %r3, %r9;
+    @%p2 bra RED_SQ_SKIP;
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r10, %r16, %r7;
+    add.u32 %r11, %r3, %r9;
+    shl.b32 %r12, %r11, 2;
+    add.u32 %r13, %r16, %r12;
+    ld.shared.f32 %f3, [%r10];
+    ld.shared.f32 %f4, [%r13];
+    add.f32 %f3, %f3, %f4;
+    st.shared.f32 [%r10], %f3;
+RED_SQ_SKIP:
+    bar.sync 0;
+    shr.u32 %r9, %r9, 1;
+    setp.gt.u32 %p5, %r9, 0;
+    @%p5 bra RED_SQ;
+    ld.shared.f32 %f11, [%r16];     // total sumsq
+    cvt.rn.f32.u32 %f6, %r1;
+    div.rn.f32 %f12, %f11, %f6;     // variance
+    add.f32 %f13, %f12, %f1;        // + eps
+    sqrt.rn.f32 %f14, %f13;
+    mov.f32 %f15, 0f3F800000;
+    div.rn.f32 %f16, %f15, %f14;    // inv
+
+    // ---- phase 3: normalize ----
+    mov.u32 %r5, %r3;
+NORM_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra NORM_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;       // &x[t]
+    ld.global.f32 %f9, [%rd6];
+    sub.f32 %f10, %f9, %f7;         // x - mean
+    mul.f32 %f10, %f10, %f16;       // * inv
+    @%p3 bra NORM_NO_W;
+    mul.wide.u32 %rd7, %r5, 4;
+    add.u64 %rd8, %rd3, %rd7;
+    ld.global.f32 %f11, [%rd8];
+    mul.f32 %f10, %f10, %f11;
+NORM_NO_W:
+    @%p4 bra NORM_NO_B;
+    mul.wide.u32 %rd7, %r5, 4;
+    add.u64 %rd8, %rd4, %rd7;
+    ld.global.f32 %f11, [%rd8];
+    add.f32 %f10, %f10, %f11;
+NORM_NO_B:
+    add.u64 %rd6, %rd2, %rd5;       // &y[t]
+    st.global.f32 [%rd6], %f10;
+    add.u32 %r5, %r5, 256;
+    bra NORM_LOOP;
+NORM_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// rmsnorm_f32 — RmsNorm per row: y = x / sqrt(mean(x^2) + eps) [* weight], no centering.
+    /// One block (256 threads) per row; a single shared-memory tree reduction computes the sum
+    /// of squares. A null weight pointer means "no affine parameter". Parameters: pointers
+    /// x, y, w (u64), then dim (u32) and eps (f32).
+    /// </summary>
+    public const string RmsNormF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry rmsnorm_f32(
+    .param .u64 paramX,
+    .param .u64 paramY,
+    .param .u64 paramW,
+    .param .u32 paramDim,
+    .param .f32 paramEps)
+{
+    .shared .align 4 .f32 red[256];
+
+    .reg .pred %p<6>;
+    .reg .u32  %r<20>;
+    .reg .f32  %f<20>;
+    .reg .u64  %rd<10>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramY];
+    ld.param.u64 %rd3, [paramW];
+    ld.param.u32 %r1, [paramDim];
+    ld.param.f32 %f1, [paramEps];
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    mul.lo.u32 %r4, %r2, %r1;
+    mov.u32 %r16, red;
+    mov.u64 %rd9, 0;
+    setp.eq.u64 %p3, %rd3, %rd9;    // weight null?
+
+    // ---- sum of squares ----
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r5, %r3;
+SQ_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra SQ_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+    add.u32 %r5, %r5, 256;
+    bra SQ_LOOP;
+SQ_DONE:
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r8, %r16, %r7;
+    st.shared.f32 [%r8], %f2;
+    bar.sync 0;
+    mov.u32 %r9, 128;
+RED_SQ:
+    setp.ge.u32 %p2, %r3, %r9;
+    @%p2 bra RED_SQ_SKIP;
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r10, %r16, %r7;
+    add.u32 %r11, %r3, %r9;
+    shl.b32 %r12, %r11, 2;
+    add.u32 %r13, %r16, %r12;
+    ld.shared.f32 %f3, [%r10];
+    ld.shared.f32 %f4, [%r13];
+    add.f32 %f3, %f3, %f4;
+    st.shared.f32 [%r10], %f3;
+RED_SQ_SKIP:
+    bar.sync 0;
+    shr.u32 %r9, %r9, 1;
+    setp.gt.u32 %p5, %r9, 0;
+    @%p5 bra RED_SQ;
+    ld.shared.f32 %f5, [%r16];      // total sumsq
+    cvt.rn.f32.u32 %f6, %r1;
+    div.rn.f32 %f7, %f5, %f6;       // sumsq / dim
+    add.f32 %f8, %f7, %f1;          // + eps
+    sqrt.rn.f32 %f9, %f8;
+    mov.f32 %f10, 0f3F800000;
+    div.rn.f32 %f11, %f10, %f9;     // inv
+
+    // ---- normalize ----
+    mov.u32 %r5, %r3;
+NORM_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra NORM_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    mul.f32 %f4, %f3, %f11;         // x * inv
+    @%p3 bra NORM_NO_W;
+    mul.wide.u32 %rd7, %r5, 4;
+    add.u64 %rd8, %rd3, %rd7;
+    ld.global.f32 %f5, [%rd8];
+    mul.f32 %f4, %f4, %f5;
+NORM_NO_W:
+    add.u64 %rd6, %rd2, %rd5;
+    st.global.f32 [%rd6], %f4;
+    add.u32 %r5, %r5, 256;
+    bra NORM_LOOP;
+NORM_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// softmax_rows_f32 — numerically stable row softmax (row max subtracted before exp),
+    /// matching the managed ActivationOps.SoftmaxRows. One block (256 threads) per row;
+    /// -inf inputs map to 0 after exp (ex2.approx of -inf), so additive masks need no
+    /// special handling. exp is ex2.approx.f32((x - max) * log2e). Parameters: pointers
+    /// x, y (u64), then dim (u32).
+    /// </summary>
+    public const string SoftmaxRowsF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry softmax_rows_f32(
+    .param .u64 paramX,
+    .param .u64 paramY,
+    .param .u32 paramDim)
+{
+    .shared .align 4 .f32 red[256];
+
+    .reg .pred %p<6>;
+    .reg .u32  %r<20>;
+    .reg .f32  %f<16>;
+    .reg .u64  %rd<10>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramY];
+    ld.param.u32 %r1, [paramDim];
+
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    mul.lo.u32 %r4, %r2, %r1;
+    mov.u32 %r16, red;
+
+    // ---- phase 1: row max ----
+    mov.f32 %f1, 0fFF800000;        // -inf
+    mov.u32 %r5, %r3;
+MAX_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra MAX_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    max.f32 %f1, %f1, %f2;
+    add.u32 %r5, %r5, 256;
+    bra MAX_LOOP;
+MAX_DONE:
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r8, %r16, %r7;
+    st.shared.f32 [%r8], %f1;
+    bar.sync 0;
+    mov.u32 %r9, 128;
+RED_MAX:
+    setp.ge.u32 %p2, %r3, %r9;
+    @%p2 bra RED_MAX_SKIP;
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r10, %r16, %r7;
+    add.u32 %r11, %r3, %r9;
+    shl.b32 %r12, %r11, 2;
+    add.u32 %r13, %r16, %r12;
+    ld.shared.f32 %f2, [%r10];
+    ld.shared.f32 %f3, [%r13];
+    max.f32 %f2, %f2, %f3;
+    st.shared.f32 [%r10], %f2;
+RED_MAX_SKIP:
+    bar.sync 0;
+    shr.u32 %r9, %r9, 1;
+    setp.gt.u32 %p4, %r9, 0;
+    @%p4 bra RED_MAX;
+    ld.shared.f32 %f4, [%r16];      // row max
+    bar.sync 0;
+
+    // ---- phase 2: sum of exp(x - max) ----
+    mov.f32 %f5, 0f00000000;
+    mov.u32 %r5, %r3;
+SUM_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra SUM_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    sub.f32 %f3, %f2, %f4;          // x - max
+    mul.f32 %f3, %f3, 0f3FB8AA3B;   // * log2e
+    ex2.approx.f32 %f6, %f3;        // exp(x - max)
+    add.f32 %f5, %f5, %f6;
+    add.u32 %r5, %r5, 256;
+    bra SUM_LOOP;
+SUM_DONE:
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r8, %r16, %r7;
+    st.shared.f32 [%r8], %f5;
+    bar.sync 0;
+    mov.u32 %r9, 128;
+RED_SUM:
+    setp.ge.u32 %p2, %r3, %r9;
+    @%p2 bra RED_SUM_SKIP;
+    shl.b32 %r7, %r3, 2;
+    add.u32 %r10, %r16, %r7;
+    add.u32 %r11, %r3, %r9;
+    shl.b32 %r12, %r11, 2;
+    add.u32 %r13, %r16, %r12;
+    ld.shared.f32 %f2, [%r10];
+    ld.shared.f32 %f3, [%r13];
+    add.f32 %f2, %f2, %f3;
+    st.shared.f32 [%r10], %f2;
+RED_SUM_SKIP:
+    bar.sync 0;
+    shr.u32 %r9, %r9, 1;
+    setp.gt.u32 %p4, %r9, 0;
+    @%p4 bra RED_SUM;
+    ld.shared.f32 %f7, [%r16];      // sum
+    mov.f32 %f8, 0f3F800000;
+    div.rn.f32 %f8, %f8, %f7;       // inv = 1 / sum
+
+    // ---- phase 3: y = exp(x - max) * inv ----
+    mov.u32 %r5, %r3;
+OUT_LOOP:
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra OUT_DONE;
+    add.u32 %r6, %r4, %r5;
+    mul.wide.u32 %rd5, %r6, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    sub.f32 %f3, %f2, %f4;
+    mul.f32 %f3, %f3, 0f3FB8AA3B;
+    ex2.approx.f32 %f6, %f3;
+    mul.f32 %f6, %f6, %f8;
+    add.u64 %rd7, %rd2, %rd5;
+    st.global.f32 [%rd7], %f6;
+    add.u32 %r5, %r5, 256;
+    bra OUT_LOOP;
+OUT_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// gelu_f32 — exact GELU: y = 0.5 * x * (1 + erf(x / sqrt(2))), elementwise (one thread
+    /// per element). erf is the Abramowitz-Stegun 7.1.26 approximation with odd symmetry, the
+    /// same form the managed ActivationOps.Erf uses; exp is ex2.approx.f32. All fma operands
+    /// are registers (no immediate-fma). Parameters: pointers x, y (u64), then count (u32);
+    /// grid = ceil(count / 256).
+    /// </summary>
+    public const string GeluF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry gelu_f32(
+    .param .u64 paramX,
+    .param .u64 paramY,
+    .param .u32 paramCount)
+{
+    .reg .pred %p<4>;
+    .reg .u32  %r<10>;
+    .reg .f32  %f<24>;
+    .reg .u64  %rd<6>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramY];
+    ld.param.u32 %r1, [paramCount];
+
+    mov.u32 %r2, %ctaid.x;
+    shl.b32 %r2, %r2, 8;            // * 256
+    mov.u32 %r3, %tid.x;
+    add.u32 %r4, %r2, %r3;          // idx
+    setp.ge.u32 %p1, %r4, %r1;
+    @%p1 bra EXIT;
+
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];      // x
+
+    abs.f32 %f2, %f1;               // ax = |x|
+    mov.f32 %f3, 0f3F800000;        // sign = 1.0
+    setp.lt.f32 %p2, %f1, 0f00000000;
+    @%p2 mov.f32 %f3, 0fBF800000;   // sign = -1.0 when x < 0
+
+    // t = 1 / (1 + P*ax)
+    mov.f32 %f16, 0f3EA7BA05;       // P
+    mov.f32 %f17, 0f3F800000;       // 1.0
+    fma.rn.f32 %f4, %f16, %f2, %f17;
+    div.rn.f32 %f5, %f17, %f4;      // t
+
+    // poly = t*(A1 + t*(A2 + t*(A3 + t*(A4 + t*A5))))  — Horner
+    mov.f32 %f6, 0f3F87DC22;        // A5
+    mov.f32 %f18, 0fBFBA00E3;       // A4
+    fma.rn.f32 %f6, %f5, %f6, %f18;
+    mov.f32 %f18, 0f3FB5F0E3;       // A3
+    fma.rn.f32 %f6, %f5, %f6, %f18;
+    mov.f32 %f18, 0fBE91A98E;       // A2
+    fma.rn.f32 %f6, %f5, %f6, %f18;
+    mov.f32 %f18, 0f3E827906;       // A1
+    fma.rn.f32 %f6, %f5, %f6, %f18;
+    mul.f32 %f7, %f5, %f6;          // poly = t * h
+
+    // e = 1 - poly * exp(-ax*ax)
+    mul.f32 %f8, %f2, %f2;          // ax^2
+    neg.f32 %f8, %f8;               // -ax^2
+    mov.f32 %f19, 0f3FB8AA3B;       // log2e
+    mul.f32 %f8, %f8, %f19;
+    ex2.approx.f32 %f9, %f8;        // exp(-ax^2)
+    neg.f32 %f10, %f7;              // -poly
+    fma.rn.f32 %f11, %f10, %f9, %f17;
+
+    // erf = sign * e
+    mul.f32 %f12, %f3, %f11;
+
+    // y = (0.5 * x) * (1 + erf)
+    mov.f32 %f13, 0f3F000000;       // 0.5
+    mul.f32 %f14, %f13, %f1;
+    add.f32 %f15, %f12, %f17;       // 1 + erf
+    mul.f32 %f16, %f14, %f15;       // y
+
+    add.u64 %rd5, %rd2, %rd3;
+    st.global.f32 [%rd5], %f16;
+EXIT:
+    ret;
+}
+""";
 }

@@ -17,6 +17,10 @@ public sealed class GpuComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _sgemmFunction;
     private readonly Lazy<UIntPtr> _sgemmFunctionTiled;
     private readonly Lazy<UIntPtr> _sgemmFunctionBatched;
+    private readonly Lazy<UIntPtr> _lnFunction;
+    private readonly Lazy<UIntPtr> _rmsNormFunction;
+    private readonly Lazy<UIntPtr> _softmaxFunction;
+    private readonly Lazy<UIntPtr> _geluFunction;
     private bool _disposed;
 
     /// <summary>Vendor of the runtime backing this context.</summary>
@@ -44,6 +48,18 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _sgemmFunctionBatched = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.SgemmF32NnBatched, "sgemm_f32_nn_batched"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _lnFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.LnF32, "ln_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _rmsNormFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.RmsNormF32, "rmsnorm_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _softmaxFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.SoftmaxRowsF32, "softmax_rows_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _geluFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.GeluF32, "gelu_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -134,6 +150,14 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr SgemmFunctionTiled => _sgemmFunctionTiled.Value;
 
     internal UIntPtr SgemmFunctionBatched => _sgemmFunctionBatched.Value;
+
+    internal UIntPtr LnFunction => _lnFunction.Value;
+
+    internal UIntPtr RmsNormFunction => _rmsNormFunction.Value;
+
+    internal UIntPtr SoftmaxFunction => _softmaxFunction.Value;
+
+    internal UIntPtr GeluFunction => _geluFunction.Value;
 
     private UIntPtr LoadFunction(string ptx, string functionName)
     {
