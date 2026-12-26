@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\EidosLoom.Engine\EidosLoom.Engine.csproj" />
+    <ProjectReference Include="..\..\src\EidosLoom.Backends.Managed\EidosLoom.Backends.Managed.csproj" />
   </ItemGroup>
 
 </Project>
