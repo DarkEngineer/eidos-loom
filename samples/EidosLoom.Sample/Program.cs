@@ -13,7 +13,8 @@ using EidosLoom.Model;
 // `--ncm [dir]` switches to the REAL engine: pure-managed transcribed NCM backends
 // on the sudoku/easy checkpoint (~162 MB, dev-time converted; tools/convert_weights.py).
 // `--gpu-info` prints detected GPU runtimes (CUDA + ROCm/HIP) and the fallback decision.
-// `--gpu-selftest [size]` runs the GPU SGEMM kernel against a CPU reference (chunk G).
+// `--gpu-selftest [size]` runs the GPU SGEMM kernels (naive + tiled + strided-batched)
+// against a CPU reference (chunks G/H/J).
 
 if (args.Contains("--gpu-info"))
 {
@@ -294,7 +295,51 @@ static int RunGpuSelfTest(string[] args)
         bool naivePass = BenchmarkKernel("naive", GpuKernels.SgemmF32Nn);
         bool tiledPass = BenchmarkKernel("tiled", GpuKernels.SgemmF32NnTiled);
 
-        bool pass = naivePass && tiledPass;
+        // Batched line (chunk J): the strided-batched kernel on the contiguous
+        // layout the engine's batched decode produces — 4 matrices sharing one
+        // A/B pattern. Identical inputs per entry still fully verify the offsets:
+        // a wrong stride or C offset shows up as a mismatch against the
+        // single-matrix oracle (C[1..3] would read/write the wrong regions).
+        const int batch = 4;
+        float[] batchA = new float[batch * size * size];
+        float[] batchB = new float[batch * size * size];
+        Array.Copy(a, 0, batchA, 0, size * size);
+        Array.Copy(b, 0, batchB, 0, size * size);
+        for (int i = 1; i < batch; i++)
+        {
+            Array.Copy(a, 0, batchA, i * size * size, size * size);
+            Array.Copy(b, 0, batchB, i * size * size, size * size);
+        }
+
+        using GpuBuffer deviceAB = GpuBuffer.Allocate(context, batch * size * size);
+        using GpuBuffer deviceBB = GpuBuffer.Allocate(context, batch * size * size);
+        using GpuBuffer deviceCB = GpuBuffer.Allocate(context, batch * size * size);
+        deviceAB.UploadFrom(batchA);
+        deviceBB.UploadFrom(batchB);
+
+        // Warm-up absorbs the batched kernel's one-time JIT too.
+        GpuKernels.SgemmF32NnBatched(context, deviceAB, deviceBB, deviceCB, size, size, size, batch);
+        context.Synchronize();
+
+        System.Diagnostics.Stopwatch watchB = System.Diagnostics.Stopwatch.StartNew();
+        GpuKernels.SgemmF32NnBatched(context, deviceAB, deviceBB, deviceCB, size, size, size, batch);
+        context.Synchronize();
+        watchB.Stop();
+
+        float[] actualB = new float[batch * size * size];
+        deviceCB.DownloadTo(actualB);
+        double maxDiffB = 0;
+        for (int i = 0; i < actualB.Length; i++)
+        {
+            maxDiffB = Math.Max(maxDiffB, Math.Abs(actualB[i] - expected[i % (size * size)]));
+        }
+
+        double secondsB = Math.Max(watchB.Elapsed.TotalSeconds, 1e-9);
+        double gflopsB = 2.0 * batch * size * size * size / secondsB / 1.0e9;
+        bool batchedPass = maxDiffB < 1.0e-2;
+        Console.WriteLine($"batched(×{batch}): max |GPU - CPU| = {maxDiffB:E3} (tolerance 1e-2) — {watchB.Elapsed.TotalMilliseconds,8:F2} ms, {gflopsB,8:F1} GFLOP/s — {(batchedPass ? "PASS" : "FAIL")}");
+
+        bool pass = naivePass && tiledPass && batchedPass;
         Console.WriteLine(pass ? "SELFTEST PASS — GPU SGEMM matches the CPU reference." : "SELFTEST FAIL — outputs diverge.");
         return pass ? 0 : 1;
 
