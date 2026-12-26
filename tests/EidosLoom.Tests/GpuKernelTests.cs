@@ -110,6 +110,97 @@ public class GpuKernelTests
         }
     }
 
+    [Fact]
+    public void SgemmF32NnTiled_MatchesCpuReference_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            // Deliberately NOT tile-aligned: M=100 (3x32+4), N=68 (2x32+4),
+            // K=52 (3x16+4) — exercises every boundary guard in the tiled kernel.
+            const int m = 100;
+            const int n = 68;
+            const int k = 52;
+
+            float[] a = DeterministicMatrix(m * k, seed: 11);
+            float[] b = DeterministicMatrix(k * n, seed: 13);
+            float[] expected = NaiveSgemm(a, b, m, n, k);
+
+            using GpuBuffer deviceA = GpuBuffer.Allocate(context, m * k);
+            using GpuBuffer deviceB = GpuBuffer.Allocate(context, k * n);
+            using GpuBuffer deviceC = GpuBuffer.Allocate(context, m * n);
+            deviceA.UploadFrom(a);
+            deviceB.UploadFrom(b);
+
+            GpuKernels.SgemmF32NnTiled(context, deviceA, deviceB, deviceC, m, n, k);
+            context.Synchronize();
+
+            float[] actual = new float[m * n];
+            deviceC.DownloadTo(actual);
+
+            double maxDiff = 0;
+            bool anyNonZero = false;
+            for (int i = 0; i < actual.Length; i++)
+            {
+                maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+                anyNonZero |= actual[i] != 0f;
+            }
+
+            Assert.True(anyNonZero, "tiled kernel produced an all-zero output — it did not run");
+            Assert.True(maxDiff < 1.0e-2, $"tiled sgemm max abs diff {maxDiff:E2} exceeds 1e-2");
+        }
+    }
+
+    [Fact]
+    public void SgemmF32NnTiled_RectSize_MatchesCpuReference_WhenAvailable()
+    {
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            // Tile-aligned but rectangular (M != N != K): catches tile-index
+            // transposition bugs that square-size tests cannot see.
+            const int m = 96;
+            const int n = 64;
+            const int k = 128;
+
+            float[] a = DeterministicMatrix(m * k, seed: 17);
+            float[] b = DeterministicMatrix(k * n, seed: 19);
+            float[] expected = NaiveSgemm(a, b, m, n, k);
+
+            using GpuBuffer deviceA = GpuBuffer.Allocate(context, m * k);
+            using GpuBuffer deviceB = GpuBuffer.Allocate(context, k * n);
+            using GpuBuffer deviceC = GpuBuffer.Allocate(context, m * n);
+            deviceA.UploadFrom(a);
+            deviceB.UploadFrom(b);
+
+            GpuKernels.SgemmF32NnTiled(context, deviceA, deviceB, deviceC, m, n, k);
+            context.Synchronize();
+
+            float[] actual = new float[m * n];
+            deviceC.DownloadTo(actual);
+
+            double maxDiff = 0;
+            for (int i = 0; i < actual.Length; i++)
+            {
+                maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+            }
+
+            Assert.True(maxDiff < 1.0e-2, $"tiled sgemm max abs diff {maxDiff:E2} exceeds 1e-2");
+        }
+    }
+
     private static float[] DeterministicMatrix(int count, uint seed)
     {
         float[] matrix = new float[count];
