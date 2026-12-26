@@ -1011,4 +1011,307 @@ EXIT:
     ret;
 }
 """;
+
+    // -----------------------------------------------------------------------
+    // embedding_gather (Chunk L): y[i, d] = table[ids[i], d] — the code/token
+    // embedding gather (DenseOps.Embedding). One block per output row (grid =
+    // outRows); the block's threads stride the row so any dim works. ids are
+    // int32 token ids (non-negative, read as u32). A pure copy, so the result is
+    // bitwise exact against the managed gather.
+    //
+    // Params (storage order, offsets):
+    //   [0]  u64 table   embedding table (vocab*dim floats)
+    //   [8]  u64 ids     int32 token ids (outRows entries)
+    //   [16] u64 y       gathered rows (outRows*dim floats)
+    //   [24] u32 dim     embedding dimension
+    // -----------------------------------------------------------------------
+    public const string EmbeddingGather = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry embedding_gather(
+    .param .u64 paramTable,
+    .param .u64 paramIds,
+    .param .u64 paramY,
+    .param .u32 paramDim)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<16>;
+    .reg .f32 %f<4>;
+    .reg .u64 %rd<8>;
+
+    mov.u32 %r1, %ctaid.x;             // r1 = output row i
+    mov.u32 %r2, %tid.x;               // r2 = d (starts at tid)
+    ld.param.u32 %r3, [paramDim];      // r3 = dim
+
+    // id = ids[i]  (int32, non-negative token id)
+    ld.param.u64 %rd1, [paramIds];
+    mul.lo.u32 %r4, %r1, 4;
+    add.u64 %rd2, %rd1, %r4;
+    ld.global.u32 %r5, [%rd2];         // r5 = id
+
+    // tableRowBase = id * dim ; outRowBase = i * dim
+    mul.lo.u32 %r6, %r5, %r3;
+    mul.lo.u32 %r7, %r1, %r3;
+
+    ld.param.u64 %rd3, [paramTable];
+    ld.param.u64 %rd4, [paramY];
+
+    // d = tid; loop while d < dim
+    setp.ge.u32 %p1, %r2, %r3;
+    @%p1 bra EXIT;
+EMB_LOOP:
+    // val = table[id*dim + d]
+    add.u32 %r8, %r6, %r2;
+    mul.lo.u32 %r9, %r8, 4;
+    add.u64 %rd5, %rd3, %r9;
+    ld.global.f32 %f1, [%rd5];
+    // y[i*dim + d] = val
+    add.u32 %r10, %r7, %r2;
+    mul.lo.u32 %r11, %r10, 4;
+    add.u64 %rd6, %rd4, %r11;
+    st.global.f32 [%rd6], %f1;
+    // d += 256
+    add.u32 %r2, %r2, 256;
+    setp.lt.u32 %p2, %r2, %r3;
+    @%p2 bra EMB_LOOP;
+EXIT:
+    ret;
+}
+""";
+
+    // -----------------------------------------------------------------------
+    // rope_apply (Chunk L): rotary position embedding, split-half rotation
+    // (RopeOps.Apply). The cos/sin tables are built CPU-side (RopeOps.BuildTables,
+    // torch-validated) and uploaded; this kernel only applies the rotation:
+    //   half = headDim/2
+    //   rot  = d < half ? -x[t, d+half] : x[t, d-half]
+    //   y[t,d] = x[t,d]*cos[t,d] + rot*sin[t,d]
+    // One block per row (grid = rows); threads stride the head_dim. fma keeps the
+    // rotation within 1e-2 of the managed mul+add form.
+    //
+    // Params (storage order, offsets):
+    //   [0]  u64 x        input  (rows*headDim floats)
+    //   [8]  u64 cos      cos table (rows*headDim floats, halves duplicated)
+    //   [16] u64 sin      sin table (rows*headDim floats)
+    //   [24] u64 y        output (rows*headDim floats)
+    //   [32] u32 headDim  even
+    // -----------------------------------------------------------------------
+    public const string RopeApply = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry rope_apply(
+    .param .u64 paramX,
+    .param .u64 paramCos,
+    .param .u64 paramSin,
+    .param .u64 paramY,
+    .param .u32 paramHeadDim)
+{
+    .reg .pred %p<4>;
+    .reg .u32 %r<20>;
+    .reg .f32 %f<12>;
+    .reg .u64 %rd<8>;
+
+    mov.u32 %r1, %ctaid.x;             // r1 = row t
+    mov.u32 %r2, %tid.x;               // r2 = d (starts at tid)
+    ld.param.u32 %r3, [paramHeadDim];  // r3 = headDim
+    shr.u32 %r4, %r3, 1;               // r4 = half
+
+    // base = t * headDim
+    mul.lo.u32 %r5, %r1, %r3;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramCos];
+    ld.param.u64 %rd3, [paramSin];
+    ld.param.u64 %rd4, [paramY];
+
+    // d = tid; loop while d < headDim
+    setp.ge.u32 %p1, %r2, %r3;
+    @%p1 bra EXIT;
+ROPE_LOOP:
+    // pos = base + d ; byteoff = pos*4
+    add.u32 %r6, %r5, %r2;
+    mul.lo.u32 %r7, %r6, 4;
+    // x = x[base+d]
+    add.u64 %rd5, %rd1, %r7;
+    ld.global.f32 %f1, [%rd5];
+    // cos = cos[base+d]
+    add.u64 %rd5, %rd2, %r7;
+    ld.global.f32 %f2, [%rd5];
+    // sin = sin[base+d]
+    add.u64 %rd5, %rd3, %r7;
+    ld.global.f32 %f3, [%rd5];
+
+    // partnerD = d < half ? d+half : d-half
+    setp.lt.u32 %p2, %r2, %r4;
+    add.u32 %r8, %r2, %r4;             // d+half
+    sub.u32 %r9, %r2, %r4;             // d-half
+    mov.u32 %r10, %r9;                 // default: d-half
+    @%p2 mov.u32 %r10, %r8;            // d<half: d+half
+
+    // rot_raw = x[base + partnerD]
+    add.u32 %r11, %r5, %r10;
+    mul.lo.u32 %r12, %r11, 4;
+    add.u64 %rd5, %rd1, %r12;
+    ld.global.f32 %f4, [%rd5];
+
+    // rot = d<half ? -rot_raw : rot_raw
+    neg.f32 %f5, %f4;
+    mov.f32 %f6, %f4;                  // default: rot_raw
+    @%p2 mov.f32 %f6, %f5;             // d<half: -rot_raw
+
+    // y = x*cos + rot*sin
+    mul.f32 %f7, %f1, %f2;
+    fma.rn.f32 %f8, %f6, %f3, %f7;
+
+    // y[base+d] = y
+    add.u64 %rd5, %rd4, %r7;
+    st.global.f32 [%rd5], %f8;
+
+    // d += 256
+    add.u32 %r2, %r2, 256;
+    setp.lt.u32 %p3, %r2, %r3;
+    @%p3 bra ROPE_LOOP;
+EXIT:
+    ret;
+}
+""";
+
+    // -----------------------------------------------------------------------
+    // argmax_rows (Chunk L): per-row first-max index (DenseOps.ArgMaxRows).
+    // out[row] = the smallest column index attaining the row maximum — ties
+    // resolve to the FIRST index, matching the managed strict `>` scan. One
+    // block per row (grid = rows); 256 threads stride the row tracking a local
+    // (value, index), then combine through a shared tree reduction (larger value
+    // wins; equal value -> smaller index). The barrier sits at the reconvergence
+    // point (the chunk-K idiom). The index is written as u32 (callers bit-cast on
+    // download).
+    //
+    // Params (storage order, offsets):
+    //   [0]  u64 x    input (rows*dim floats)
+    //   [8]  u64 out  u32 first-max index per row (rows entries)
+    //   [16] u32 dim
+    // -----------------------------------------------------------------------
+    public const string ArgMaxRows = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry argmax_rows(
+    .param .u64 paramX,
+    .param .u64 paramOut,
+    .param .u32 paramDim)
+{
+    .reg .pred %p<8>;
+    .reg .u32 %r<28>;
+    .reg .f32 %f<12>;
+    .reg .u64 %rd<8>;
+
+    .shared .align 4 .f32 redVal[256];
+    .shared .align 4 .u32 redIdx[256];
+
+    mov.u32 %r1, %ctaid.x;             // r1 = row
+    mov.u32 %r2, %tid.x;               // r2 = tid
+
+    ld.param.u32 %r3, [paramDim];
+    ld.param.u64 %rd1, [paramX];
+
+    // rowBase = row*dim ; xrow = &x[row*dim]
+    mul.lo.u32 %r4, %r1, %r3;
+    mul.wide.u32 %rd2, %r4, 4;
+    add.u64 %rd3, %rd1, %rd2;
+
+    // local best: val = -inf, idx = 0
+    mov.f32 %f1, 0fFF800000;
+    mov.u32 %r5, 0;
+
+    // strided loop: d = tid; while d < dim: track first-max
+    mov.u32 %r6, %r2;                  // r6 = d
+    setp.ge.u32 %p1, %r6, %r3;
+    @%p1 bra AM_DONE;
+AM_LOOP:
+    add.u32 %r7, %r4, %r6;             // rowBase + d
+    mul.wide.u32 %rd4, %r7, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f2, [%rd5];         // f2 = v
+    setp.gt.f32 %p2, %f2, %f1;         // v > bestVal? (strict -> first max)
+    @%p2 mov.f32 %f1, %f2;
+    @%p2 mov.u32 %r5, %r6;
+    add.u32 %r6, %r6, 256;
+    setp.lt.u32 %p3, %r6, %r3;
+    @%p3 bra AM_LOOP;
+AM_DONE:
+
+    // redVal[tid] = bestVal ; redIdx[tid] = bestIdx
+    mov.u32 %r16, redVal;
+    mov.u32 %r17, redIdx;
+    shl.b32 %r8, %r2, 2;
+    add.u32 %r9, %r16, %r8;
+    st.shared.f32 [%r9], %f1;
+    add.u32 %r9, %r17, %r8;
+    st.shared.u32 [%r9], %r5;
+    bar.sync 0;
+
+    // tree reduction over (val, idx): larger val wins; equal val -> smaller idx.
+    mov.u32 %r10, 128;
+AM_REDUCE:
+    setp.ge.u32 %p4, %r2, %r10;        // tid >= stride?
+    @%p4 bra AM_REDUCE_SKIP;
+
+    add.u32 %r11, %r2, %r10;           // tid + stride
+    shl.b32 %r12, %r11, 2;
+    shl.b32 %r13, %r2, 2;
+    // A = (redVal[tid], redIdx[tid])
+    add.u32 %r14, %r16, %r13;
+    ld.shared.f32 %f3, [%r14];
+    add.u32 %r14, %r17, %r13;
+    ld.shared.u32 %r15, [%r14];
+    // B = (redVal[tid+stride], redIdx[tid+stride])
+    add.u32 %r14, %r16, %r12;
+    ld.shared.f32 %f4, [%r14];
+    add.u32 %r14, %r17, %r12;
+    ld.shared.u32 %r18, [%r14];
+
+    // default: pick A
+    mov.f32 %f5, %f3;
+    mov.u32 %r19, %r15;
+    // if B > A: pick B
+    setp.gt.f32 %p5, %f4, %f3;
+    @%p5 mov.f32 %f5, %f4;
+    @%p5 mov.u32 %r19, %r18;
+    // if tie (A == B): pick the smaller index
+    setp.eq.f32 %p6, %f3, %f4;
+    @!%p6 bra AM_COMB_DONE;
+    setp.lt.u32 %p7, %r18, %r15;       // idxB < idxA?
+    @%p7 mov.f32 %f5, %f4;
+    @%p7 mov.u32 %r19, %r18;
+AM_COMB_DONE:
+    add.u32 %r14, %r16, %r13;
+    st.shared.f32 [%r14], %f5;
+    add.u32 %r14, %r17, %r13;
+    st.shared.u32 [%r14], %r19;
+
+AM_REDUCE_SKIP:
+    bar.sync 0;
+    shr.u32 %r10, %r10, 1;
+    setp.gt.u32 %p3, %r10, 0;
+    @%p3 bra AM_REDUCE;
+
+    // thread 0 writes redIdx[0] to out[row]
+    ld.shared.u32 %r20, [%r17];
+    setp.eq.u32 %p3, %r2, 0;
+    @%p3 bra AM_WRITE;
+    bra AM_END;
+AM_WRITE:
+    ld.param.u64 %rd6, [paramOut];
+    mul.lo.u32 %r21, %r1, 4;
+    add.u64 %rd7, %rd6, %r21;
+    st.global.u32 [%rd7], %r20;
+AM_END:
+    ret;
+}
+""";
 }

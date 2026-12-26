@@ -21,6 +21,9 @@ public sealed class GpuComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _rmsNormFunction;
     private readonly Lazy<UIntPtr> _softmaxFunction;
     private readonly Lazy<UIntPtr> _geluFunction;
+    private readonly Lazy<UIntPtr> _embeddingFunction;
+    private readonly Lazy<UIntPtr> _ropeFunction;
+    private readonly Lazy<UIntPtr> _argMaxFunction;
     private bool _disposed;
 
     /// <summary>Vendor of the runtime backing this context.</summary>
@@ -60,6 +63,15 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _geluFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.GeluF32, "gelu_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _embeddingFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.EmbeddingGather, "embedding_gather"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _ropeFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.RopeApply, "rope_apply"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _argMaxFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.ArgMaxRows, "argmax_rows"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -158,6 +170,12 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr SoftmaxFunction => _softmaxFunction.Value;
 
     internal UIntPtr GeluFunction => _geluFunction.Value;
+
+    internal UIntPtr EmbeddingFunction => _embeddingFunction.Value;
+
+    internal UIntPtr RopeFunction => _ropeFunction.Value;
+
+    internal UIntPtr ArgMaxFunction => _argMaxFunction.Value;
 
     private UIntPtr LoadFunction(string ptx, string functionName)
     {
