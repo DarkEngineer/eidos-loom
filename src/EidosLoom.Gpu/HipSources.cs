@@ -442,4 +442,32 @@ extern "C" __global__ void interpolate_area_f32(
     y[d * channels + c] = sum * inv;
 }
 """;
+
+    /// <summary>
+    /// matmul_transposed_b_f32 — the transposed-B GEMM (DenseOps.MatMulTransposedB): c (m,n) with
+    /// c[i,j] = dot(a row i, b row j), a (m,k) and b (n,k) row-major fp32. This single shape is BOTH
+    /// the attention-score pattern (q @ k^T at head_dim 64) AND the Linear pattern (y = x @ W^T with the
+    /// torch weight stored [out_features, in_features]). One thread per output element (i, j); grid =
+    /// ceil(m*n / 256). The managed oracle accumulates with an 8-lane Vector.FusedMultiplyAdd dot, so the
+    /// sequential in-kernel dot differs only by FMA rounding — the parity gate is a tolerance, not
+    /// bitwise. Parameters: pointers a, b, c (u64), then m, k, n (i32).
+    /// </summary>
+    public const string MatMulTransposedBF32 = """
+extern "C" __global__ void matmul_transposed_b_f32(
+    const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c,
+    int m, int k, int n)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = m * n;
+    if (tid >= total) { return; }
+    const int i = tid / n;
+    const int j = tid % n;
+    float acc = 0.0f;
+    for (int kk = 0; kk < k; kk++)
+    {
+        acc += a[i * k + kk] * b[j * k + kk];
+    }
+    c[i * n + j] = acc;
+}
+""";
 }

@@ -25,6 +25,7 @@ public sealed class RocmComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _convSameFunction;
     private readonly Lazy<UIntPtr> _linearResampleFunction;
     private readonly Lazy<UIntPtr> _areaResampleFunction;
+    private readonly Lazy<UIntPtr> _matMulTransposedBFunction;
     private readonly List<UIntPtr> _loadedModules = [];
     private readonly object _moduleLock = new();
     private bool _disposed;
@@ -77,6 +78,9 @@ public sealed class RocmComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _areaResampleFunction = new Lazy<UIntPtr>(
             () => LoadKernel(HipSources.InterpolateAreaF32, "interpolate_area_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _matMulTransposedBFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.MatMulTransposedBF32, "matmul_transposed_b_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -195,6 +199,8 @@ public sealed class RocmComputeContext : IDisposable
     internal UIntPtr LinearResampleFunction => _linearResampleFunction.Value;
 
     internal UIntPtr AreaResampleFunction => _areaResampleFunction.Value;
+
+    internal UIntPtr MatMulTransposedBFunction => _matMulTransposedBFunction.Value;
 
     /// <summary>
     /// Compiles HIP source text through hiprtc and resolves <paramref name="kernelName"/> to a
