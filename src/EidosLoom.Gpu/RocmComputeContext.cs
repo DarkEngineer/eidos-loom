@@ -1,0 +1,307 @@
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace EidosLoom.Gpu;
+
+/// <summary>
+/// A bound ROCm/HIP compute context (chunk M): device memory, hiprtc JIT module loading,
+/// and kernel launches re-bind the device per call (hipSetDevice), so many concurrent
+/// sessions can share one context safely. HIP source is compiled at runtime by the
+/// user-installed hiprtc — auto-targeting the current AMD GPU — so nothing native is bundled
+/// and no offline ROCm toolkit is required. This is the AMD counterpart of
+/// <see cref="GpuComputeContext"/>; the two are independent (a machine prefers one runtime).
+/// </summary>
+public sealed class RocmComputeContext : IDisposable
+{
+    private readonly RocmDriverApi.RocmFunctions _api;
+    private readonly Lazy<UIntPtr> _sgemmFunction;
+    private readonly List<UIntPtr> _loadedModules = [];
+    private readonly object _moduleLock = new();
+    private bool _disposed;
+
+    /// <summary>Vendor of the runtime backing this context.</summary>
+    public GpuVendor Vendor { get; } = GpuVendor.Rocm;
+
+    /// <summary>Descriptor of the device the context is bound to.</summary>
+    public GpuDeviceDescriptor Device { get; }
+
+    /// <summary>Zero-based device index within the runtime.</summary>
+    public int DeviceIndex { get; }
+
+    internal RocmDriverApi.RocmFunctions Api => _api;
+
+    private RocmComputeContext(RocmDriverApi.RocmFunctions api, GpuDeviceDescriptor device, int deviceIndex)
+    {
+        _api = api;
+        Device = device;
+        DeviceIndex = deviceIndex;
+        _sgemmFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.SgemmF32Nn, "sgemm_f32_nn"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    /// <summary>
+    /// Creates a context on the preferred runtime's AMD device, or returns null with a
+    /// human-readable reason. Never throws — the detection contract carries over.
+    /// </summary>
+    public static RocmComputeContext? TryCreate(out string? reason, int deviceIndex = 0)
+    {
+        reason = null;
+        IGpuRuntime? runtime = GpuDetector.PreferredRuntime;
+        if (runtime is null)
+        {
+            reason = "no GPU runtime detected — the CPU backend (G1) stays in charge";
+            return null;
+        }
+
+        if (runtime.Vendor != GpuVendor.Rocm)
+        {
+            reason = $"ROCm compute offload requires an AMD ROCm/HIP runtime, but the preferred runtime is {runtime.Vendor}";
+            return null;
+        }
+
+        if (!RocmDriverApi.TryResolve(out RocmDriverApi.RocmFunctions api, out string apiReason))
+        {
+            reason = apiReason;
+            return null;
+        }
+
+        if (deviceIndex < 0 || deviceIndex >= runtime.DeviceCount)
+        {
+            reason = $"device index {deviceIndex} out of range (the runtime reports {runtime.DeviceCount} device(s))";
+            return null;
+        }
+
+        GpuDeviceDescriptor? device = runtime.GetDescriptor(deviceIndex);
+        if (device is null)
+        {
+            reason = $"device {deviceIndex} could not be probed";
+            return null;
+        }
+
+        try
+        {
+            // hipInit is idempotent and already ran during detection; calling it again keeps
+            // the context self-sufficient even if it is ever created outside the detector path.
+            if (api.HipInit is { } hipInit)
+            {
+                int initStatus = hipInit(0);
+                if (initStatus != 0)
+                {
+                    reason = $"hipInit failed ({DescribeError(api, initStatus)})";
+                    return null;
+                }
+            }
+
+            int status = api.HipSetDevice(deviceIndex);
+            if (status != 0)
+            {
+                reason = $"hipSetDevice failed ({DescribeError(api, status)})";
+                return null;
+            }
+
+            return new RocmComputeContext(api, device, deviceIndex);
+        }
+        catch (Exception ex)
+        {
+            reason = $"context creation failed: {ex.Message}";
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Binds this context to the calling thread. Every operation does this first —
+    /// cheap, and it makes a shared context safe across concurrent sessions.
+    /// </summary>
+    public void Bind()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int status = _api.HipSetDevice(DeviceIndex);
+        if (status != 0)
+        {
+            throw new InvalidOperationException($"hipSetDevice failed ({DescribeError(_api, status)})");
+        }
+    }
+
+    /// <summary>Blocks until all prior work on this context has completed.</summary>
+    public void Synchronize()
+    {
+        Bind();
+        int status = _api.HipDeviceSynchronize();
+        if (status != 0)
+        {
+            throw new InvalidOperationException($"hipDeviceSynchronize failed ({DescribeError(_api, status)})");
+        }
+    }
+
+    internal UIntPtr SgemmFunction => _sgemmFunction.Value;
+
+    /// <summary>
+    /// Compiles HIP source text through hiprtc and resolves <paramref name="kernelName"/> to a
+    /// launchable function handle. No compile options are passed: hiprtc auto-targets the
+    /// architecture of the current device (validated bit-exact on gfx1151). The loaded module
+    /// is tracked so <see cref="Dispose"/> can release it.
+    /// </summary>
+    private UIntPtr LoadKernel(string hipSource, string kernelName)
+    {
+        Bind();
+
+        byte[] source = Encoding.UTF8.GetBytes(hipSource + "\0");
+        GCHandle pinnedSource = GCHandle.Alloc(source, GCHandleType.Pinned);
+        byte[] nameBytes = Encoding.UTF8.GetBytes(kernelName + "\0");
+        GCHandle pinnedName = GCHandle.Alloc(nameBytes, GCHandleType.Pinned);
+
+        UIntPtr program = UIntPtr.Zero;
+        try
+        {
+            int status = _api.HipRtcCreateProgram(
+                out program,
+                pinnedSource.AddrOfPinnedObject(),
+                pinnedName.AddrOfPinnedObject(),
+                0, IntPtr.Zero, IntPtr.Zero);
+            if (status != 0)
+            {
+                throw new InvalidOperationException($"hiprtcCreateProgram failed (hiprtcResult {status})");
+            }
+
+            status = _api.HipRtcCompileProgram(program, 0, IntPtr.Zero);
+            if (status != 0)
+            {
+                throw new InvalidOperationException(
+                    $"hiprtcCompileProgram failed (hiprtcResult {status}). {ReadProgramLog(program)}");
+            }
+
+            status = _api.HipRtcGetCodeSize(program, out UIntPtr codeSize);
+            if (status != 0)
+            {
+                throw new InvalidOperationException($"hiprtcGetCodeSize failed (hiprtcResult {status})");
+            }
+
+            byte[] code = new byte[checked((int)codeSize.ToUInt64())];
+            GCHandle pinnedCode = GCHandle.Alloc(code, GCHandleType.Pinned);
+            try
+            {
+                status = _api.HipRtcGetCode(program, pinnedCode.AddrOfPinnedObject());
+                if (status != 0)
+                {
+                    throw new InvalidOperationException($"hiprtcGetCode failed (hiprtcResult {status})");
+                }
+
+                status = _api.HipModuleLoadData(out UIntPtr module, pinnedCode.AddrOfPinnedObject());
+                if (status != 0)
+                {
+                    throw new InvalidOperationException($"hipModuleLoadData failed ({DescribeError(_api, status)})");
+                }
+
+                lock (_moduleLock)
+                {
+                    _loadedModules.Add(module);
+                }
+
+                status = _api.HipModuleGetFunction(out UIntPtr function, module, pinnedName.AddrOfPinnedObject());
+                if (status != 0)
+                {
+                    throw new InvalidOperationException($"hipModuleGetFunction failed ({DescribeError(_api, status)})");
+                }
+
+                return function;
+            }
+            finally
+            {
+                pinnedCode.Free();
+            }
+        }
+        finally
+        {
+            if (program != UIntPtr.Zero && _api.HipRtcDestroyProgram is { } destroyProgram)
+            {
+                destroyProgram(ref program);
+            }
+
+            pinnedName.Free();
+            pinnedSource.Free();
+        }
+    }
+
+    private string ReadProgramLog(UIntPtr program)
+    {
+        if (_api.HipRtcGetProgramLogSize is null || _api.HipRtcGetProgramLog is null)
+        {
+            return "(no compiler log available)";
+        }
+
+        try
+        {
+            _api.HipRtcGetProgramLogSize(program, out UIntPtr logSize);
+            long size = checked((long)logSize.ToUInt64());
+            if (size <= 1)
+            {
+                return "(empty compiler log)";
+            }
+
+            byte[] log = new byte[size];
+            GCHandle pinned = GCHandle.Alloc(log, GCHandleType.Pinned);
+            try
+            {
+                _api.HipRtcGetProgramLog(program, pinned.AddrOfPinnedObject());
+                int end = Array.IndexOf(log, (byte)0);
+                string text = end >= 0 ? Encoding.UTF8.GetString(log, 0, end) : Encoding.UTF8.GetString(log);
+                return string.IsNullOrWhiteSpace(text) ? "(empty compiler log)" : text.Trim();
+            }
+            finally
+            {
+                pinned.Free();
+            }
+        }
+        catch (Exception)
+        {
+            return "(compiler log unreadable)";
+        }
+    }
+
+    internal static string DescribeError(RocmDriverApi.RocmFunctions api, int status)
+    {
+        if (api.HipGetErrorString is { } getErrorString)
+        {
+            IntPtr message = getErrorString(status);
+            if (message != IntPtr.Zero)
+            {
+                string? text = Marshal.PtrToStringAnsi(message);
+                if (!string.IsNullOrEmpty(text))
+                {
+                    return text;
+                }
+            }
+        }
+
+        return $"hipError_t {status}";
+    }
+
+    /// <summary>Releases the context (best effort; teardown must not crash shutdown).</summary>
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            Bind();
+            foreach (UIntPtr module in _loadedModules)
+            {
+                _api.HipModuleUnload?.Invoke(module);
+            }
+
+            _loadedModules.Clear();
+        }
+        catch (Exception)
+        {
+            // Best-effort teardown.
+        }
+        finally
+        {
+            _disposed = true;
+        }
+    }
+}

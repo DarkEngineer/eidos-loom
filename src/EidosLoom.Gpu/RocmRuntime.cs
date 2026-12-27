@@ -47,8 +47,15 @@ public sealed class RocmRuntime : IGpuRuntime
     /// <summary>Probes the HIP runtime once; never throws (missing runtime ⇒ unavailable).</summary>
     public RocmRuntime()
     {
+        // ROCm is often installed under /opt/rocm/lib without being on the dynamic-loader
+        // path, so after the bare sonames we also try the absolute location (no
+        // LD_LIBRARY_PATH export required). .so.7 covers ROCm 7.x alongside .so.6/.so.5.
         if (!DriverLoader.TryLoad(
-                ["libamdhip64.so.6", "libamdhip64.so.5", "libamdhip64.so", "amdhip64.dll"],
+                [
+                    "libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5", "libamdhip64.so",
+                    "/opt/rocm/lib/libamdhip64.so.7", "/opt/rocm/lib/libamdhip64.so",
+                    "amdhip64.dll",
+                ],
                 out IntPtr handle,
                 out string loadReason))
         {
