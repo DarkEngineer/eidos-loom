@@ -22,6 +22,7 @@ public sealed class RocmComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _embeddingFunction;
     private readonly Lazy<UIntPtr> _ropeFunction;
     private readonly Lazy<UIntPtr> _argMaxFunction;
+    private readonly Lazy<UIntPtr> _convSameFunction;
     private readonly List<UIntPtr> _loadedModules = [];
     private readonly object _moduleLock = new();
     private bool _disposed;
@@ -65,6 +66,9 @@ public sealed class RocmComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _argMaxFunction = new Lazy<UIntPtr>(
             () => LoadKernel(HipSources.ArgMaxRows, "argmax_rows"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _convSameFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.Conv1dSameF32, "conv1d_same_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -177,6 +181,8 @@ public sealed class RocmComputeContext : IDisposable
     internal UIntPtr RopeFunction => _ropeFunction.Value;
 
     internal UIntPtr ArgMaxFunction => _argMaxFunction.Value;
+
+    internal UIntPtr ConvSameFunction => _convSameFunction.Value;
 
     /// <summary>
     /// Compiles HIP source text through hiprtc and resolves <paramref name="kernelName"/> to a

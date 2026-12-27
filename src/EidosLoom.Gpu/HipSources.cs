@@ -335,4 +335,43 @@ extern "C" __global__ void argmax_rows(
     if (tid == 0) { out[row] = redIdx[0]; }
 }
 """;
+
+    /// <summary>
+    /// conv1d_same_f32 — same-length 1-D convolution with zero padding k/2 (odd kernels),
+    /// matching the managed ConvOps.Conv1dSame (the quant_resi Phi blend applied at every
+    /// decode level). x (length, inC) -> y (length, outC); w is torch nn.Conv1d layout
+    /// (outC, inC, k); a null bias pointer means "no bias". One thread per output element
+    /// (position, channel) with the SAME i-then-j accumulation order as the CPU oracle, so
+    /// only FMA contraction can differ from it. Parameters: pointers x, w, bias, y (u64),
+    /// then length, inC, outC, k (i32); grid = ceil(length*outC / 256).
+    /// </summary>
+    public const string Conv1dSameF32 = """
+extern "C" __global__ void conv1d_same_f32(
+    const float* __restrict__ x, const float* __restrict__ w,
+    const float* __restrict__ bias, float* __restrict__ y,
+    int length, int inC, int outC, int k)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = length * outC;
+    if (tid >= total) { return; }
+    const int l = tid / outC;
+    const int o = tid % outC;
+    const int pad = k / 2;
+    float acc = (bias != nullptr) ? bias[o] : 0.0f;
+    const int wBase = o * inC * k;
+    for (int i = 0; i < inC; i++)
+    {
+        const int wRow = wBase + i * k;
+        for (int j = 0; j < k; j++)
+        {
+            const int src = l + j - pad;
+            if ((unsigned)src < (unsigned)length)
+            {
+                acc += x[src * inC + i] * w[wRow + j];
+            }
+        }
+    }
+    y[l * outC + o] = acc;
+}
+""";
 }
