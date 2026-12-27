@@ -23,6 +23,7 @@ public sealed class RocmComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _ropeFunction;
     private readonly Lazy<UIntPtr> _argMaxFunction;
     private readonly Lazy<UIntPtr> _convSameFunction;
+    private readonly Lazy<UIntPtr> _convTransposeStridedFunction;
     private readonly Lazy<UIntPtr> _linearResampleFunction;
     private readonly Lazy<UIntPtr> _areaResampleFunction;
     private readonly Lazy<UIntPtr> _matMulTransposedBFunction;
@@ -72,6 +73,9 @@ public sealed class RocmComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _convSameFunction = new Lazy<UIntPtr>(
             () => LoadKernel(HipSources.Conv1dSameF32, "conv1d_same_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _convTransposeStridedFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.ConvTranspose1dStridedF32, "conv_transpose1d_strided_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
         _linearResampleFunction = new Lazy<UIntPtr>(
             () => LoadKernel(HipSources.InterpolateLinearF32, "interpolate_linear_f32"),
@@ -195,6 +199,8 @@ public sealed class RocmComputeContext : IDisposable
     internal UIntPtr ArgMaxFunction => _argMaxFunction.Value;
 
     internal UIntPtr ConvSameFunction => _convSameFunction.Value;
+
+    internal UIntPtr ConvTransposeStridedFunction => _convTransposeStridedFunction.Value;
 
     internal UIntPtr LinearResampleFunction => _linearResampleFunction.Value;
 

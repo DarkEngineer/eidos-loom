@@ -376,6 +376,44 @@ extern "C" __global__ void conv1d_same_f32(
 """;
 
     /// <summary>
+    /// conv_transpose1d_strided_f32 — strided transposed 1-D convolution WITHOUT padding,
+    /// matching the managed ConvOps.ConvTranspose1dStrided (the learned level-0 upsampler that
+    /// maps the single level-0 query — length 1 — up to the full context with k = stride).
+    /// x (inLength, inC) -> y (outLength, outC) with outLength = (inLength-1)*stride + k; w is
+    /// torch nn.ConvTranspose1d layout (inC, outC, k); a null bias pointer means "no bias".
+    /// One thread per output element (position p, channel o) GATHERS every (input position i,
+    /// tap j) with i*stride + j == p — tap j = p - i*stride, skipped when outside [0, k) — and
+    /// accumulates x[i*inC+c] * w[(c*outC+o)*k + j] over the input channels in the SAME i-then-c
+    /// order as the CPU oracle, so only FMA contraction can differ. Parameters: pointers x, w,
+    /// bias, y (u64), then inLength, inC, stride, outC, k, outLength (i32); grid =
+    /// ceil(outLength*outC / 256).
+    /// </summary>
+    public const string ConvTranspose1dStridedF32 = """
+extern "C" __global__ void conv_transpose1d_strided_f32(
+    const float* __restrict__ x, const float* __restrict__ w,
+    const float* __restrict__ bias, float* __restrict__ y,
+    int inLength, int inC, int stride, int outC, int k, int outLength)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = outLength * outC;
+    if (tid >= total) { return; }
+    const int p = tid / outC;
+    const int o = tid % outC;
+    float acc = (bias != nullptr) ? bias[o] : 0.0f;
+    for (int i = 0; i < inLength; i++)
+    {
+        const int j = p - i * stride;
+        if (j < 0 || j >= k) { continue; }
+        for (int c = 0; c < inC; c++)
+        {
+            acc += x[i * inC + c] * w[(c * outC + o) * k + j];
+        }
+    }
+    y[p * outC + o] = acc;
+}
+""";
+
+    /// <summary>
     /// interpolate_linear_f32 — linear interpolation along the length axis (torch
     /// interpolate mode="linear", align_corners=False), matching the managed
     /// ResampleOps.InterpolateLinear: x (fromLen, channels) -> y (toLen, channels), packed
