@@ -1314,4 +1314,332 @@ AM_END:
     ret;
 }
 """;
+
+    /// <summary>
+    /// conv1d_same_f32 — same-length 1-D convolution with zero padding k/2 (odd kernels),
+    /// matching the managed ConvOps.Conv1dSame (the quant_resi Phi blend applied at every
+    /// decode level) and the HIP conv1d_same_f32 (chunk O). x (length, inC) -> y (length,
+    /// outC); w is torch nn.Conv1d layout (outC, inC, k); a null bias pointer means "no
+    /// bias". One thread per output element (position, channel) with the SAME i-then-j
+    /// accumulation order as the CPU oracle, so only FMA contraction can differ from it.
+    /// Parameters: pointers x, w, bias, y (u64), then length, inC, outC, k (u32); grid =
+    /// ceil(length*outC / 256).
+    /// </summary>
+    public const string Conv1dSameF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry conv1d_same_f32(
+    .param .u64 paramX,
+    .param .u64 paramW,
+    .param .u64 paramBias,
+    .param .u64 paramY,
+    .param .u32 paramLength,
+    .param .u32 paramInC,
+    .param .u32 paramOutC,
+    .param .u32 paramK)
+{
+    .reg .pred %p<8>;
+    .reg .u32  %r<32>;
+    .reg .f32  %f<16>;
+    .reg .u64  %rd<24>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramW];
+    ld.param.u64 %rd3, [paramBias];
+    ld.param.u64 %rd4, [paramY];
+    ld.param.u32 %r1, [paramLength];
+    ld.param.u32 %r2, [paramInC];
+    ld.param.u32 %r3, [paramOutC];
+    ld.param.u32 %r4, [paramK];
+
+    // tid = ctaid.x * 256 + tid.x
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %tid.x;
+    shl.b32 %r7, %r5, 8;
+    add.u32 %r8, %r7, %r6;
+    // total = length * outC; if (tid >= total) return
+    mul.lo.u32 %r9, %r1, %r3;
+    setp.ge.u32 %p1, %r8, %r9;
+    @%p1 bra CONV_DONE;
+
+    // l = tid / outC; o = tid % outC
+    div.u32 %r10, %r8, %r3;
+    rem.u32 %r11, %r8, %r3;
+    // pad = k / 2 (k positive)
+    shr.u32 %r12, %r4, 1;
+
+    // acc = (bias != null) ? bias[o] : 0.0f
+    mov.u64 %rd9, 0;
+    setp.eq.u64 %p2, %rd3, %rd9;
+    @%p2 bra CONV_NO_BIAS;
+    mul.wide.u32 %rd10, %r11, 4;
+    add.u64 %rd11, %rd3, %rd10;
+    ld.global.f32 %f1, [%rd11];
+    mov.f32 %f2, %f1;
+    bra CONV_BIAS_DONE;
+CONV_NO_BIAS:
+    mov.f32 %f2, 0f00000000;
+CONV_BIAS_DONE:
+
+    // wBase = o * inC * k
+    mul.lo.u32 %r13, %r11, %r2;
+    mul.lo.u32 %r14, %r13, %r4;
+
+    // ---- i loop (input channels) ----
+    mov.u32 %r15, 0;
+CONV_I_LOOP:
+    setp.ge.u32 %p3, %r15, %r2;
+    @%p3 bra CONV_I_DONE;
+    // wRow = wBase + i*k
+    mul.lo.u32 %r16, %r15, %r4;
+    add.u32 %r17, %r14, %r16;
+    // ---- j loop (kernel taps) ----
+    mov.u32 %r18, 0;
+CONV_J_LOOP:
+    setp.ge.u32 %p4, %r18, %r4;
+    @%p4 bra CONV_J_DONE;
+    // src = l + j - pad; accumulate when (unsigned)src < (unsigned)length
+    add.u32 %r19, %r10, %r18;
+    sub.u32 %r20, %r19, %r12;
+    setp.lt.u32 %p5, %r20, %r1;
+    @%p5 bra CONV_ACC;
+    bra CONV_J_NEXT;
+CONV_ACC:
+    mul.lo.u32 %r21, %r20, %r2;
+    add.u32 %r22, %r21, %r15;
+    mul.wide.u32 %rd12, %r22, 4;
+    add.u64 %rd13, %rd1, %rd12;
+    ld.global.f32 %f3, [%rd13];
+    add.u32 %r23, %r17, %r18;
+    mul.wide.u32 %rd14, %r23, 4;
+    add.u64 %rd15, %rd2, %rd14;
+    ld.global.f32 %f4, [%rd15];
+    fma.rn.f32 %f2, %f3, %f4, %f2;
+CONV_J_NEXT:
+    add.u32 %r18, %r18, 1;
+    bra CONV_J_LOOP;
+CONV_J_DONE:
+    add.u32 %r15, %r15, 1;
+    bra CONV_I_LOOP;
+CONV_I_DONE:
+    // y[l*outC + o] = acc
+    mul.lo.u32 %r24, %r10, %r3;
+    add.u32 %r25, %r24, %r11;
+    mul.wide.u32 %rd16, %r25, 4;
+    add.u64 %rd17, %rd4, %rd16;
+    st.global.f32 [%rd17], %f2;
+CONV_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// interpolate_linear_f32 — linear interpolation along the length axis (torch
+    /// interpolate mode="linear", align_corners=False), matching the managed
+    /// ResampleOps.InterpolateLinear and the HIP interpolate_linear_f32 (chunk P): x
+    /// (fromLen, channels) -> y (toLen, channels), packed row-major fp32. Source coordinate
+    /// src = (d+0.5)*scale - 0.5 with scale = fromLen/toLen, clamped at the left edge; the
+    /// last source row is clamped when lo >= fromLen-1. One thread per output element
+    /// (position, channel); grid = ceil(toLen*channels / 256). Parameters: pointers x, y
+    /// (u64), then fromLen, toLen, channels (u32). Linear interpolation is continuous in
+    /// src, so only FMA contraction can drift vs the CPU oracle (by ~slope*ulp).
+    /// </summary>
+    public const string InterpolateLinearF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry interpolate_linear_f32(
+    .param .u64 paramX,
+    .param .u64 paramY,
+    .param .u32 paramFromLen,
+    .param .u32 paramToLen,
+    .param .u32 paramChannels)
+{
+    .reg .pred %p<6>;
+    .reg .u32  %r<32>;
+    .reg .f32  %f<16>;
+    .reg .u64  %rd<24>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramY];
+    ld.param.u32 %r1, [paramFromLen];
+    ld.param.u32 %r2, [paramToLen];
+    ld.param.u32 %r3, [paramChannels];
+
+    // tid = ctaid.x * 256 + tid.x
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %tid.x;
+    shl.b32 %r6, %r4, 8;
+    add.u32 %r7, %r6, %r5;
+    // total = toLen * channels; if (tid >= total) return
+    mul.lo.u32 %r8, %r2, %r3;
+    setp.ge.u32 %p1, %r7, %r8;
+    @%p1 bra LIN_DONE;
+
+    // d = tid / channels; c = tid % channels
+    div.u32 %r9, %r7, %r3;
+    rem.u32 %r10, %r7, %r3;
+
+    // scale = (float)fromLen / (float)toLen
+    cvt.rn.f32.u32 %f1, %r1;
+    cvt.rn.f32.u32 %f2, %r2;
+    div.rn.f32 %f3, %f1, %f2;
+
+    // src = (d + 0.5f) * scale - 0.5f, clamped at 0
+    cvt.rn.f32.u32 %f4, %r9;
+    add.f32 %f5, %f4, 0f3F000000;
+    mul.f32 %f5, %f5, %f3;
+    sub.f32 %f5, %f5, 0f3F000000;
+    mov.f32 %f6, 0f00000000;
+    setp.lt.f32 %p2, %f5, %f6;
+    @%p2 mov.f32 %f5, %f6;
+
+    // lo = (int)src (src >= 0, so truncate = floor)
+    cvt.rzi.u32.f32 %r11, %f5;
+    // if (lo >= fromLen - 1) clamp to the last source row
+    sub.u32 %r12, %r1, 1;
+    setp.ge.u32 %p3, %r11, %r12;
+    @%p3 bra LIN_LAST;
+
+    // lam = src - (float)lo
+    cvt.rn.f32.u32 %f7, %r11;
+    sub.f32 %f8, %f5, %f7;
+    // y = (1-lam)*x[lo*channels+c] + lam*x[(lo+1)*channels+c]
+    mul.lo.u32 %r13, %r11, %r3;
+    add.u32 %r14, %r13, %r10;
+    mul.wide.u32 %rd3, %r14, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f9, [%rd4];
+    add.u32 %r15, %r11, 1;
+    mul.lo.u32 %r16, %r15, %r3;
+    add.u32 %r17, %r16, %r10;
+    mul.wide.u32 %rd5, %r17, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f10, [%rd6];
+    mov.f32 %f11, 0f3F800000;
+    sub.f32 %f11, %f11, %f8;
+    mul.f32 %f11, %f11, %f9;
+    mul.f32 %f12, %f8, %f10;
+    add.f32 %f11, %f11, %f12;
+    bra LIN_STORE;
+LIN_LAST:
+    // y = x[(fromLen-1)*channels + c]
+    mul.lo.u32 %r18, %r12, %r3;
+    add.u32 %r19, %r18, %r10;
+    mul.wide.u32 %rd7, %r19, 4;
+    add.u64 %rd8, %rd1, %rd7;
+    ld.global.f32 %f11, [%rd8];
+LIN_STORE:
+    // y[d*channels + c]
+    mul.lo.u32 %r20, %r9, %r3;
+    add.u32 %r21, %r20, %r10;
+    mul.wide.u32 %rd9, %r21, 4;
+    add.u64 %rd9, %rd2, %rd9;
+    st.global.f32 [%rd9], %f11;
+LIN_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// interpolate_area_f32 — adaptive area average along the length axis (torch
+    /// interpolate mode="area"), matching the managed ResampleOps.InterpolateArea and the
+    /// HIP interpolate_area_f32 (chunk P): bins are start = floor(d*fromLen/toLen), end =
+    /// ceil((d+1)*fromLen/toLen) with a never-empty guard (end = start+1 when they collide,
+    /// the out > in case), each output the bin mean. Bin bounds use 64-bit integer math
+    /// exactly like the CPU oracle. One thread per output element (position, channel); grid =
+    /// ceil(toLen*channels / 256). Parameters: pointers x, y (u64), then fromLen, toLen,
+    /// channels (u32). The per-channel sum runs in the same sequential order as the oracle.
+    /// </summary>
+    public const string InterpolateAreaF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry interpolate_area_f32(
+    .param .u64 paramX,
+    .param .u64 paramY,
+    .param .u32 paramFromLen,
+    .param .u32 paramToLen,
+    .param .u32 paramChannels)
+{
+    .reg .pred %p<6>;
+    .reg .u32  %r<32>;
+    .reg .f32  %f<16>;
+    .reg .u64  %rd<24>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramY];
+    ld.param.u32 %r1, [paramFromLen];
+    ld.param.u32 %r2, [paramToLen];
+    ld.param.u32 %r3, [paramChannels];
+
+    // tid = ctaid.x * 256 + tid.x
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %tid.x;
+    shl.b32 %r6, %r4, 8;
+    add.u32 %r7, %r6, %r5;
+    // total = toLen * channels; if (tid >= total) return
+    mul.lo.u32 %r8, %r2, %r3;
+    setp.ge.u32 %p1, %r7, %r8;
+    @%p1 bra AREA_DONE;
+
+    // d = tid / channels; c = tid % channels
+    div.u32 %r9, %r7, %r3;
+    rem.u32 %r10, %r7, %r3;
+
+    // start = (u64)d * fromLen / toLen  (64-bit bin math, like the oracle)
+    mul.wide.u32 %rd3, %r9, %r1;
+    cvt.u64.u32 %rd4, %r2;
+    div.u64 %rd5, %rd3, %rd4;
+    cvt.u32.u64 %r11, %rd5;
+
+    // endNum = ((u64)d + 1) * fromLen + toLen - 1 ; end = endNum / toLen
+    add.u32 %r12, %r9, 1;
+    mul.wide.u32 %rd6, %r12, %r1;
+    sub.u32 %r13, %r2, 1;
+    cvt.u64.u32 %rd7, %r13;
+    add.u64 %rd6, %rd6, %rd7;
+    div.u64 %rd8, %rd6, %rd4;
+    cvt.u32.u64 %r14, %rd8;
+
+    // never-empty guard: if (end <= start) end = start + 1
+    setp.le.u32 %p2, %r14, %r11;
+    @%p2 add.u32 %r14, %r11, 1;
+
+    // inv = 1.0f / (float)(end - start)
+    sub.u32 %r15, %r14, %r11;
+    cvt.rn.f32.u32 %f1, %r15;
+    mov.f32 %f2, 0f3F800000;
+    div.rn.f32 %f3, %f2, %f1;
+
+    // sum = 0; for l in [start, end): sum += x[l*channels + c]
+    mov.f32 %f4, 0f00000000;
+    mov.u32 %r16, %r11;
+AREA_LOOP:
+    setp.ge.u32 %p3, %r16, %r14;
+    @%p3 bra AREA_SUM_DONE;
+    mul.lo.u32 %r17, %r16, %r3;
+    add.u32 %r18, %r17, %r10;
+    mul.wide.u32 %rd9, %r18, 4;
+    add.u64 %rd10, %rd1, %rd9;
+    ld.global.f32 %f5, [%rd10];
+    add.f32 %f4, %f4, %f5;
+    add.u32 %r16, %r16, 1;
+    bra AREA_LOOP;
+AREA_SUM_DONE:
+    // y[d*channels + c] = sum * inv
+    mul.f32 %f4, %f4, %f3;
+    mul.lo.u32 %r19, %r9, %r3;
+    add.u32 %r20, %r19, %r10;
+    mul.wide.u32 %rd11, %r20, 4;
+    add.u64 %rd11, %rd2, %rd11;
+    st.global.f32 [%rd11], %f4;
+AREA_DONE:
+    ret;
+}
+""";
 }

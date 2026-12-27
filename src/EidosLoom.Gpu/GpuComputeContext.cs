@@ -24,6 +24,9 @@ public sealed class GpuComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _embeddingFunction;
     private readonly Lazy<UIntPtr> _ropeFunction;
     private readonly Lazy<UIntPtr> _argMaxFunction;
+    private readonly Lazy<UIntPtr> _convSameFunction;
+    private readonly Lazy<UIntPtr> _linearResampleFunction;
+    private readonly Lazy<UIntPtr> _areaResampleFunction;
     private bool _disposed;
 
     /// <summary>Vendor of the runtime backing this context.</summary>
@@ -72,6 +75,15 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _argMaxFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.ArgMaxRows, "argmax_rows"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _convSameFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.Conv1dSameF32, "conv1d_same_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _linearResampleFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.InterpolateLinearF32, "interpolate_linear_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _areaResampleFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.InterpolateAreaF32, "interpolate_area_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -176,6 +188,12 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr RopeFunction => _ropeFunction.Value;
 
     internal UIntPtr ArgMaxFunction => _argMaxFunction.Value;
+
+    internal UIntPtr ConvSameFunction => _convSameFunction.Value;
+
+    internal UIntPtr LinearResampleFunction => _linearResampleFunction.Value;
+
+    internal UIntPtr AreaResampleFunction => _areaResampleFunction.Value;
 
     private UIntPtr LoadFunction(string ptx, string functionName)
     {
