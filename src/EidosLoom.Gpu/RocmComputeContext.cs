@@ -15,6 +15,13 @@ public sealed class RocmComputeContext : IDisposable
 {
     private readonly RocmDriverApi.RocmFunctions _api;
     private readonly Lazy<UIntPtr> _sgemmFunction;
+    private readonly Lazy<UIntPtr> _lnFunction;
+    private readonly Lazy<UIntPtr> _rmsNormFunction;
+    private readonly Lazy<UIntPtr> _softmaxFunction;
+    private readonly Lazy<UIntPtr> _geluFunction;
+    private readonly Lazy<UIntPtr> _embeddingFunction;
+    private readonly Lazy<UIntPtr> _ropeFunction;
+    private readonly Lazy<UIntPtr> _argMaxFunction;
     private readonly List<UIntPtr> _loadedModules = [];
     private readonly object _moduleLock = new();
     private bool _disposed;
@@ -37,6 +44,27 @@ public sealed class RocmComputeContext : IDisposable
         DeviceIndex = deviceIndex;
         _sgemmFunction = new Lazy<UIntPtr>(
             () => LoadKernel(HipSources.SgemmF32Nn, "sgemm_f32_nn"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _lnFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.LnF32, "ln_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _rmsNormFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.RmsNormF32, "rmsnorm_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _softmaxFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.SoftmaxRowsF32, "softmax_rows_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _geluFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.GeluF32, "gelu_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _embeddingFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.EmbeddingGather, "embedding_gather"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _ropeFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.RopeApply, "rope_apply"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _argMaxFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.ArgMaxRows, "argmax_rows"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -135,6 +163,20 @@ public sealed class RocmComputeContext : IDisposable
     }
 
     internal UIntPtr SgemmFunction => _sgemmFunction.Value;
+
+    internal UIntPtr LnFunction => _lnFunction.Value;
+
+    internal UIntPtr RmsNormFunction => _rmsNormFunction.Value;
+
+    internal UIntPtr SoftmaxFunction => _softmaxFunction.Value;
+
+    internal UIntPtr GeluFunction => _geluFunction.Value;
+
+    internal UIntPtr EmbeddingFunction => _embeddingFunction.Value;
+
+    internal UIntPtr RopeFunction => _ropeFunction.Value;
+
+    internal UIntPtr ArgMaxFunction => _argMaxFunction.Value;
 
     /// <summary>
     /// Compiles HIP source text through hiprtc and resolves <paramref name="kernelName"/> to a
