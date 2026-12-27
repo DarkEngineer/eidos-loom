@@ -374,4 +374,72 @@ extern "C" __global__ void conv1d_same_f32(
     y[l * outC + o] = acc;
 }
 """;
+
+    /// <summary>
+    /// interpolate_linear_f32 — linear interpolation along the length axis (torch
+    /// interpolate mode="linear", align_corners=False), matching the managed
+    /// ResampleOps.InterpolateLinear: x (fromLen, channels) -> y (toLen, channels), packed
+    /// row-major fp32. Source coordinate src = (d+0.5)*scale - 0.5 with scale = fromLen/toLen,
+    /// clamped at the left edge; the last source row is clamped when lo >= fromLen-1; otherwise
+    /// (1-lam)*x[lo] + lam*x[lo+1]. One thread per output element (position, channel); grid =
+    /// ceil(toLen*channels / 256). Parameters: pointers x, y (u64), then fromLen, toLen, channels
+    /// (i32). Linear interpolation is continuous in src, so only FMA contraction can drift vs the
+    /// CPU oracle (by ~slope*ulp), never a row jump.
+    /// </summary>
+    public const string InterpolateLinearF32 = """
+extern "C" __global__ void interpolate_linear_f32(
+    const float* __restrict__ x, float* __restrict__ y,
+    int fromLen, int toLen, int channels)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = toLen * channels;
+    if (tid >= total) { return; }
+    const int d = tid / channels;
+    const int c = tid % channels;
+    const float scale = (float)fromLen / (float)toLen;
+    float src = (d + 0.5f) * scale - 0.5f;
+    if (src < 0.0f) { src = 0.0f; }
+    const int lo = (int)src;
+    if (lo >= fromLen - 1)
+    {
+        y[d * channels + c] = x[(fromLen - 1) * channels + c];
+        return;
+    }
+    const float lam = src - (float)lo;
+    y[d * channels + c] = (1.0f - lam) * x[lo * channels + c] + lam * x[(lo + 1) * channels + c];
+}
+""";
+
+    /// <summary>
+    /// interpolate_area_f32 — adaptive area average along the length axis (torch
+    /// interpolate mode="area"), matching the managed ResampleOps.InterpolateArea: bins are
+    /// start = floor(d*fromLen/toLen), end = ceil((d+1)*fromLen/toLen) with a never-empty guard
+    /// (end = start+1 when they collide, the out > in case), each output = the bin mean. Bin
+    /// bounds use 64-bit integer math exactly like the CPU oracle. One thread per output element;
+    /// grid = ceil(toLen*channels / 256). Parameters: pointers x, y (u64), then fromLen, toLen,
+    /// channels (i32). The per-channel sum runs in the same sequential order as the CPU oracle.
+    /// </summary>
+    public const string InterpolateAreaF32 = """
+extern "C" __global__ void interpolate_area_f32(
+    const float* __restrict__ x, float* __restrict__ y,
+    int fromLen, int toLen, int channels)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = toLen * channels;
+    if (tid >= total) { return; }
+    const int d = tid / channels;
+    const int c = tid % channels;
+    int start = (int)((long long)d * fromLen / toLen);
+    const long long endNum = ((long long)d + 1) * fromLen + toLen - 1;
+    int end = (int)(endNum / toLen);
+    if (end <= start) { end = start + 1; }
+    const float inv = 1.0f / (float)(end - start);
+    float sum = 0.0f;
+    for (int l = start; l < end; l++)
+    {
+        sum += x[l * channels + c];
+    }
+    y[d * channels + c] = sum * inv;
+}
+""";
 }
