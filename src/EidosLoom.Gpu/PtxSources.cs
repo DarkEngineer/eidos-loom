@@ -1642,4 +1642,92 @@ AREA_DONE:
     ret;
 }
 """;
+
+    /// <summary>
+    /// matmul_transposed_b_f32 — the transposed-B GEMM (DenseOps.MatMulTransposedB): c (m,n) with
+    /// c[i,j] = dot(a row i, b row j), a (m,k) and b (n,k) row-major fp32. This single shape is BOTH
+    /// the attention-score pattern (q @ k^T at head_dim 64) AND the Linear pattern (y = x @ W^T with
+    /// the torch weight stored [out_features, in_features]) — the most-used GEMM in the decode
+    /// ladder. Mirrors the HIP matmul_transposed_b_f32 (chunk Q): one thread per output element
+    /// (i, j); grid = ceil(m*n / 256). The managed oracle accumulates with an 8-lane
+    /// Vector.FusedMultiplyAdd dot, so the sequential in-kernel dot differs only by FMA rounding —
+    /// the parity gate is a tolerance, not bitwise. Parameters: pointers a, b, c (u64), then m, k, n
+    /// (u32).
+    /// </summary>
+    public const string MatMulTransposedBF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry matmul_transposed_b_f32(
+    .param .u64 paramA,
+    .param .u64 paramB,
+    .param .u64 paramC,
+    .param .u32 paramM,
+    .param .u32 paramK,
+    .param .u32 paramN)
+{
+    .reg .pred %p<8>;
+    .reg .u32  %r<32>;
+    .reg .f32  %f<16>;
+    .reg .u64  %rd<24>;
+
+    ld.param.u64 %rd1, [paramA];
+    ld.param.u64 %rd2, [paramB];
+    ld.param.u64 %rd3, [paramC];
+    ld.param.u32 %r1, [paramM];
+    ld.param.u32 %r2, [paramK];
+    ld.param.u32 %r3, [paramN];
+
+    // tid = ctaid.x * 256 + tid.x
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %tid.x;
+    shl.b32 %r7, %r5, 8;
+    add.u32 %r8, %r7, %r6;
+    // total = m * n; if (tid >= total) return
+    mul.lo.u32 %r9, %r1, %r3;
+    setp.ge.u32 %p1, %r8, %r9;
+    @%p1 bra MATMUL_DONE;
+
+    // i = tid / n; j = tid % n
+    div.u32 %r10, %r8, %r3;
+    rem.u32 %r11, %r8, %r3;
+
+    // acc = 0.0f
+    mov.f32 %f3, 0f00000000;
+
+    // ---- kk loop ----
+    mov.u32 %r12, 0;
+MATMUL_KK_LOOP:
+    setp.ge.u32 %p2, %r12, %r2;
+    @%p2 bra MATMUL_KK_DONE;
+    // aVal = a[i*k + kk]
+    mul.lo.u32 %r13, %r10, %r2;
+    add.u32 %r14, %r13, %r12;
+    mul.wide.u32 %rd4, %r14, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f1, [%rd5];
+    // bVal = b[j*k + kk]
+    mul.lo.u32 %r15, %r11, %r2;
+    add.u32 %r16, %r15, %r12;
+    mul.wide.u32 %rd6, %r16, 4;
+    add.u64 %rd7, %rd2, %rd6;
+    ld.global.f32 %f2, [%rd7];
+    // acc = fma(aVal, bVal, acc)
+    fma.rn.f32 %f3, %f1, %f2, %f3;
+    // kk++
+    add.u32 %r12, %r12, 1;
+    bra MATMUL_KK_LOOP;
+MATMUL_KK_DONE:
+
+    // c[i*n + j] = acc
+    mul.lo.u32 %r17, %r10, %r3;
+    add.u32 %r18, %r17, %r11;
+    mul.wide.u32 %rd8, %r18, 4;
+    add.u64 %rd9, %rd3, %rd8;
+    st.global.f32 [%rd9], %f3;
+MATMUL_DONE:
+    ret;
+}
+""";
 }
