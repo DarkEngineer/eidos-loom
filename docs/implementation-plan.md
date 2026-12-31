@@ -417,6 +417,45 @@ or native libraries).
     and resample in chunk S, the TN-GEMM in chunk T, conv-transpose in chunk U,
     conv-strided in chunk V; the ROCm counterparts in chunks O/P/Q/R, with the ROCm
     conv-strided and tiled GEMM still pending on the AMD side).
+
+    **Phase 3m (chunk W — DONE):** the GPU-backed decode adapter — the G3
+    backend proper — ships, closing the item Phase 3l listed as remaining. New
+    project `EidosLoom.Backends.Gpu` (references `EidosLoom.Gpu` +
+    `EidosLoom.Model`) with `GpuDecodeAdapter.Generate`: the device mirror of
+    NextConceptTransformer.Generate — prefix embedding gather + wte projection,
+    the learned level-0 upsampler, per-level Phi blend / area downsample / wte
+    projection / 8-block transformer / head, soft codebook feedback and
+    trajectory snapshots, every managed op mapped onto a shipped kernel (Linear
+    -> TN-GEMM + bias-add; MatMul -> naive SGEMM, k-ascending like the oracle;
+    the rest -> the shipped norm/rope/softmax/GELU/argmax/conv/resample
+    kernels). Six new glue kernels close the ladder gap — additive types
+    `GpuElementwiseOps` + `GpuCopyOps` beside the frozen surfaces, one new lazy
+    handle each on `GpuComputeContext`: `bias_add_f32` (the Linear tail, 32 B
+    params), `scale_f32` (soft-embedding temperature; 1/T exact for T = 4, 24 B),
+    `affine2_f32` (ONE kernel for the residual add (1,1), the Phi blend (0.5,
+    0.5) and the score scale+mask (0.125, 1) — the exact power-of-two constants
+    make both multiplies exact, so the fma chain rounds once and matches the
+    managed oracles bitwise; 36 B), `head_gather_f32`/`head_scatter_f32`
+    (per-head QKV column slices in/out of the fused Qkv/AttnOut buffers, 32 B)
+    and `copy_block_f32` (sequence assembly, head-row extraction, trajectory
+    snapshots, 32 B). Per-level rope tables, additive masks and level-embedding
+    rows are precomputed host-side in the constructor; Generate allocates all
+    scratch per call, so many concurrent sessions share one adapter safely.
+    Suite **181/181** on the agent; 7 new detection-gated facts (3 elementwise +
+    3 copy + 1 adapter).
+
+    LIVE-VERIFIED on the RTX 3060 (driver 621.47): all six glue kernels JIT
+    clean and match their oracles — the bias/scale/affine facts gate
+    effectively-exact (1e-6) and the copy facts are pure copies. One test-side
+    defect surfaced and was fixed: the affine mask case compares -inf legs, and
+    the naive abs-difference computed NaN for matching infinities — the kernel
+    was correct from the start; `AssertNear` now treats matching ±inf as equal.
+    The decode-adapter fact gates on the local checkpoint (codes exact, logits
+    <= 1e-3, zhats <= 1e-2, reference grid decoded through the managed VQ-VAE
+    from the GPU run's own final latent): no machine currently pairs a CUDA
+    runtime with the ~162 MB sudoku/easy checkpoint, so that is the one gate
+    still awaiting the weights on a CUDA machine — the adapter's device gate
+    opens the moment the checkpoint lands in the model directory.
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
