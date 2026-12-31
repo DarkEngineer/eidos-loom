@@ -473,6 +473,17 @@ or native libraries).
   regions, and fresh AMD allocations are not zeroed (the CUDA ones happened to
   be); the tests now zero-fill dst (ROCm + CUDA). The ROCm decode adapter can
   now use the full ladder kernel set on AMD.
+
+* **Phase 3o — ROCm decode adapter (chunk Y).** The AMD counterpart of the chunk-W
+  CUDA adapter: `RocmDecodeAdapter` mirrors `GpuDecodeAdapter` op for op onto the
+  Rocm* kernel types (same ladder, same order, same constants, same per-call
+  scratch layout; shared `NcmGenerationResult`). The full 12-level ladder ran on
+  gfx1151: codes exact, logits and zhats inside the same gates as CUDA, reference
+  grid out of the GPU run's own final latent — 2 s for the ladder itself. Suite
+  188/188 on the agent (the ROCm adapter fact no-ops there) and **188/188 on
+  llama** — the first full NCM generation verified on AMD hardware, with the
+  checkpoint (SHA-1-verified transfer) now living on the LXC as well. Both GPU
+  decode paths are device-complete.
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
