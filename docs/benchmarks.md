@@ -128,3 +128,43 @@ Decoder (ms)           min=    0.011  p50=    0.012  p95=    0.017  p99=    0.53
    *Allocated* column is the RAM proxy. Peak VRAM comes with the ONNX GPU backend.
 3. **ShortRun job** — initial numbers (3 iterations). Use the default job for
    publication-grade statistics.
+
+## GPU device measurements — tiled GEMM (chunk AA, 2026-12-31)
+
+Real-device numbers for the CUDA decode path, measured with `tools/adaptprobe`
+(throwaway console probe on the RTX 3060 Laptop, Debug build, sudoku/easy
+checkpoint, reference prefix): the full 12-level, 322-position NCM ladder plus a
+single-GEMM microbenchmark (200 iterations, QKV shape m=130, k=512, n=1536).
+
+| Measurement | Naive GEMM | Tiled GEMM | Speedup |
+|---|---:|---:|---:|
+| QKV GEMM (m=130, k=512, n=1536) | 1.844 ms (0.11 TFLOP/s) | 0.142 ms (1.44 TFLOP/s) | **13x** |
+| Full decode ladder (12 levels) | 836 ms | 206 ms (median of 3 runs) | **4.05x** |
+
+**Method.** The ladder runs through `GpuDecodeAdapter`. The naive baseline is the
+chunk-W state: all GEMMs via `matmul_transposed_b_f32` (one thread per output
+element, no data reuse). Chunk AA moves every TN GEMM to
+`matmul_transposed_b_f32_tiled` (32x32 shared-memory tiles, 2x2 register
+sub-tiles, K step 16 — a structural mirror of the proven `sgemm_f32_nn_tiled`,
+with the single semantic change of the B-load address for the [n, k] layout).
+The attention pv GEMM (NN, n=64) also moves to `SgemmF32NnTiled` — measured
+neutral at this narrow shape (few blocks, low occupancy); kept for uniformity.
+
+**Correctness gates (all pass on device).** Tiled kernel vs the managed oracle
+over 8 shapes including non-tile-aligned boundaries (inside the 1e-2 max-abs
+gate, with an any-nonzero sanity); full adapter regression — codes exact,
+logits inside 1e-3, zhats inside 1e-2, committed grid exact via the managed
+VQ-VAE decode of the GPU run's own final latent.
+
+**Why the ladder is 4x when the GEMM is 13x.** GEMMs were ~86% of the naive
+ladder (716 of 836 ms). After tiling, the remaining ~140 ms is non-GEMM work:
+softmax/norms, resampling, glue kernels and launch overhead. The naive GEMM ran
+at ~1% of the RTX 3060's fp32 peak (issue-bound); the tiled kernel reaches ~13%
+— deeper register blocking / double buffering is the next lever, to be measured,
+not guessed.
+
+**Caveats.** Single-shot ladder timing varies run-to-run (206/206/208 ms median
+reported; a 259 ms first-run-after-build outlier was discarded). Debug build;
+Release builds and async copies would improve further. The fp16/int8 weight
+paths (the chunk-Z ablation proved fp16 decision-lossless) would halve
+bandwidth — deferred until the fp32 tiled path is exhausted.

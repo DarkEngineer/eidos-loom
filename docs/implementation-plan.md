@@ -490,6 +490,24 @@ or native libraries).
   llama** — the first full NCM generation verified on AMD hardware, with the
   checkpoint (SHA-1-verified transfer) now living on the LXC as well. Both GPU
   decode paths are device-complete.
+
+* **Phase 3p — tiled GEMM on the CUDA decode path (chunk AA).** Measured ground
+  truth first (adaptprobe, RTX 3060 Laptop): the naive one-thread-per-element
+  GEMM runs at ~0.11 TFLOP/s — ~1% of fp32 peak, issue-bound — and GEMMs are
+  ~86% of the 836 ms full-ladder wall; the earlier "[1 s]" adapter fact was real
+  (78 GFLOP at ~0.09 TFLOP/s — a GF/TF misread had made it look impossible).
+  New PTX kernel `matmul_transposed_b_f32_tiled`: 32x32 shared-memory tiles,
+  2x2 register sub-tiles, K step 16 — a structural mirror of the proven
+  `sgemm_f32_nn_tiled` with the single semantic change of the B-load address
+  (b is [n, k]). New additive type `GpuGemmTiledOps` (frozen `GpuGemmOps`
+  untouched); one lazy handle on `GpuComputeContext`; the adapter's nine TN GEMM
+  call sites plus the attention pv GEMM (NN, measured neutral at n=64, kept for
+  uniformity) now run tiled. Device-verified on the RTX 3060: kernel-vs-managed
+  parity over 8 shapes including non-tile-aligned boundaries, adapter regression
+  exact (codes, logits, zhats, committed grid), **ladder 836 -> 206 ms (4.05x)**,
+  **QKV GEMM 1.844 -> 0.142 ms (13x, 0.11 -> 1.44 TFLOP/s)**. Suite 196/196 on
+  the agent (the tiled fact no-ops there: no CUDA). Numbers and caveats in
+  [`docs/benchmarks.md`](benchmarks.md).
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
