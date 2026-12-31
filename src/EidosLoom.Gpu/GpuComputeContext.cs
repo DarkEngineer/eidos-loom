@@ -30,6 +30,12 @@ public sealed class GpuComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _matMulTransposedBFunction;
     private readonly Lazy<UIntPtr> _convTransposeStridedFunction;
     private readonly Lazy<UIntPtr> _convStridedFunction;
+    private readonly Lazy<UIntPtr> _biasAddFunction;
+    private readonly Lazy<UIntPtr> _scaleFunction;
+    private readonly Lazy<UIntPtr> _affine2Function;
+    private readonly Lazy<UIntPtr> _headGatherFunction;
+    private readonly Lazy<UIntPtr> _headScatterFunction;
+    private readonly Lazy<UIntPtr> _copyBlockFunction;
     private bool _disposed;
 
     /// <summary>Vendor of the runtime backing this context.</summary>
@@ -96,6 +102,24 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _convStridedFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.Conv1dStridedF32, "conv1d_strided_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _biasAddFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.BiasAddF32, "bias_add_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _scaleFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.ScaleF32, "scale_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _affine2Function = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.Affine2F32, "affine2_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _headGatherFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.HeadGatherF32, "head_gather_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _headScatterFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.HeadScatterF32, "head_scatter_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _copyBlockFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.CopyBlockF32, "copy_block_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -212,6 +236,18 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr ConvTransposeStridedFunction => _convTransposeStridedFunction.Value;
 
     internal UIntPtr ConvStridedFunction => _convStridedFunction.Value;
+
+    internal UIntPtr BiasAddFunction => _biasAddFunction.Value;
+
+    internal UIntPtr ScaleFunction => _scaleFunction.Value;
+
+    internal UIntPtr Affine2Function => _affine2Function.Value;
+
+    internal UIntPtr HeadGatherFunction => _headGatherFunction.Value;
+
+    internal UIntPtr HeadScatterFunction => _headScatterFunction.Value;
+
+    internal UIntPtr CopyBlockFunction => _copyBlockFunction.Value;
 
     private UIntPtr LoadFunction(string ptx, string functionName)
     {

@@ -1980,4 +1980,344 @@ CONVSTRID_DONE:
     ret;
 }
 """;
+
+    /// <summary>
+    /// bias_add_f32 — out[tid] = g[tid] + bias[tid % cols]: the Linear tail the
+    /// decode ladder needs beside the GEMMs (every DenseOps.Linear is a
+    /// transposed-B GEMM plus a per-column bias add). One thread per element;
+    /// out may alias g (in-place). Parameters: pointers g, bias, out (u64),
+    /// then rows, cols (u32).
+    /// </summary>
+    public const string BiasAddF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry bias_add_f32(
+    .param .u64 paramG,
+    .param .u64 paramBias,
+    .param .u64 paramOut,
+    .param .u32 paramRows,
+    .param .u32 paramCols)
+{
+    .reg .pred  %p<2>;
+    .reg .u32   %r<12>;
+    .reg .f32   %f<4>;
+    .reg .u64   %rd<16>;
+
+    ld.param.u64 %rd1, [paramG];
+    ld.param.u64 %rd2, [paramBias];
+    ld.param.u64 %rd3, [paramOut];
+    ld.param.u32 %r1, [paramRows];
+    ld.param.u32 %r2, [paramCols];
+
+    // tid = blockIdx.x * 256 + threadIdx.x
+    mov.u32 %r3, %ctaid.x;
+    mov.u32 %r4, %tid.x;
+    shl.b32 %r5, %r3, 8;
+    add.u32 %r6, %r5, %r4;
+
+    // total = rows * cols; if (tid >= total) return
+    mul.lo.u32 %r7, %r1, %r2;
+    setp.ge.u32 %p1, %r6, %r7;
+    @%p1 bra BIASADD_DONE;
+
+    // c = tid % cols; biasVal = bias[c]
+    rem.u32 %r8, %r6, %r2;
+    mul.wide.u32 %rd4, %r8, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f1, [%rd5];
+
+    // out[tid] = g[tid] + biasVal (load-before-store; out == g is safe)
+    mul.wide.u32 %rd6, %r6, 4;
+    add.u64 %rd7, %rd1, %rd6;
+    ld.global.f32 %f2, [%rd7];
+    add.f32 %f3, %f2, %f1;
+    add.u64 %rd8, %rd3, %rd6;
+    st.global.f32 [%rd8], %f3;
+BIASADD_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// scale_f32 — out[i] = alpha * x[i]: the soft-embedding temperature scale
+    /// (logits / softTemperature with alpha = 1/T exact for T = 4). One thread
+    /// per element. Parameters: pointers x, out (u64), then count (u32), alpha
+    /// (f32).
+    /// </summary>
+    public const string ScaleF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry scale_f32(
+    .param .u64 paramX,
+    .param .u64 paramOut,
+    .param .u32 paramCount,
+    .param .f32 paramAlpha)
+{
+    .reg .pred  %p<2>;
+    .reg .u32   %r<8>;
+    .reg .f32   %f<4>;
+    .reg .u64   %rd<8>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramOut];
+    ld.param.u32 %r1, [paramCount];
+    ld.param.f32 %f1, [paramAlpha];
+
+    // tid = blockIdx.x * 256 + threadIdx.x; if (tid >= count) return
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    shl.b32 %r4, %r2, 8;
+    add.u32 %r5, %r4, %r3;
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra SCALE_DONE;
+
+    mul.wide.u32 %rd3, %r5, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.f32 %f2, [%rd4];
+    mul.f32 %f3, %f2, %f1;
+    st.global.f32 [%rd5], %f3;
+SCALE_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// affine2_f32 — out = a * alpha + b * beta via fma(b, beta, 0) then
+    /// fma(a, alpha, that): ONE kernel for the decode ladder's three two-input
+    /// blends — the residual add (1,1), the Phi blend (0.5, 0.5) and the
+    /// attention-score scale+mask (0.125, 1). With the ladder's exact
+    /// power-of-two constants both multiplies are exact, so the chain rounds
+    /// exactly once per element — bitwise equal to the managed oracles. One
+    /// thread per element; out may alias a or b. Parameters: pointers a, b, out
+    /// (u64), then count (u32), alpha (f32), beta (f32).
+    /// </summary>
+    public const string Affine2F32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry affine2_f32(
+    .param .u64 paramA,
+    .param .u64 paramB,
+    .param .u64 paramOut,
+    .param .u32 paramCount,
+    .param .f32 paramAlpha,
+    .param .f32 paramBeta)
+{
+    .reg .pred  %p<2>;
+    .reg .u32   %r<8>;
+    .reg .f32   %f<6>;
+    .reg .u64   %rd<8>;
+
+    ld.param.u64 %rd1, [paramA];
+    ld.param.u64 %rd2, [paramB];
+    ld.param.u64 %rd3, [paramOut];
+    ld.param.u32 %r1, [paramCount];
+    ld.param.f32 %f1, [paramAlpha];
+    ld.param.f32 %f2, [paramBeta];
+
+    // tid = blockIdx.x * 256 + threadIdx.x; if (tid >= count) return
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %tid.x;
+    shl.b32 %r4, %r2, 8;
+    add.u32 %r5, %r4, %r3;
+    setp.ge.u32 %p1, %r5, %r1;
+    @%p1 bra AFFINE2_DONE;
+
+    mul.wide.u32 %rd4, %r5, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    add.u64 %rd6, %rd2, %rd4;
+    add.u64 %rd7, %rd3, %rd4;
+    ld.global.f32 %f3, [%rd5];
+    ld.global.f32 %f4, [%rd6];
+
+    // t = b * beta (exact for power-of-two beta); out = a * alpha + t
+    fma.rn.f32 %f5, %f4, %f2, 0f00000000;
+    fma.rn.f32 %f3, %f3, %f1, %f5;
+    st.global.f32 [%rd7], %f3;
+AFFINE2_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// head_gather_f32 — dst[r, c] = src[r, colOff + c]: the per-head QKV
+    /// extraction out of the fused (rows, 3*G) Qkv buffer (one 64-wide column
+    /// slice per head). One thread per output element; grid =
+    /// ceil(rows*cols / 256). Parameters: pointers src, dst (u64), then rows,
+    /// srcRowStride, colOff, cols (u32).
+    /// </summary>
+    public const string HeadGatherF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry head_gather_f32(
+    .param .u64 paramSrc,
+    .param .u64 paramDst,
+    .param .u32 paramRows,
+    .param .u32 paramSrcRowStride,
+    .param .u32 paramColOff,
+    .param .u32 paramCols)
+{
+    .reg .pred  %p<2>;
+    .reg .u32   %r<16>;
+    .reg .f32   %f<4>;
+    .reg .u64   %rd<8>;
+
+    ld.param.u64 %rd1, [paramSrc];
+    ld.param.u64 %rd2, [paramDst];
+    ld.param.u32 %r1, [paramRows];
+    ld.param.u32 %r2, [paramSrcRowStride];
+    ld.param.u32 %r3, [paramColOff];
+    ld.param.u32 %r4, [paramCols];
+
+    // tid = blockIdx.x * 256 + threadIdx.x
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %tid.x;
+    shl.b32 %r7, %r5, 8;
+    add.u32 %r8, %r7, %r6;
+
+    // total = rows * cols; if (tid >= total) return
+    mul.lo.u32 %r9, %r1, %r4;
+    setp.ge.u32 %p1, %r8, %r9;
+    @%p1 bra HEADGATHER_DONE;
+
+    // r = tid / cols; c = tid % cols; srcIdx = r*srcRowStride + colOff + c
+    div.u32 %r10, %r8, %r4;
+    rem.u32 %r11, %r8, %r4;
+    mul.lo.u32 %r12, %r10, %r2;
+    add.u32 %r13, %r12, %r3;
+    add.u32 %r13, %r13, %r11;
+    mul.wide.u32 %rd3, %r13, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+
+    // dst[tid] = val
+    mul.wide.u32 %rd5, %r8, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    st.global.f32 [%rd6], %f1;
+HEADGATHER_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// head_scatter_f32 — dst[r, colOff + c] = src[r, c]: the per-head context
+    /// write-back into the fused (rows, G) AttnOut buffer (inverse of
+    /// head_gather). One thread per output element; grid =
+    /// ceil(rows*cols / 256). Parameters: pointers src, dst (u64), then rows,
+    /// dstRowStride, colOff, cols (u32).
+    /// </summary>
+    public const string HeadScatterF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry head_scatter_f32(
+    .param .u64 paramSrc,
+    .param .u64 paramDst,
+    .param .u32 paramRows,
+    .param .u32 paramDstRowStride,
+    .param .u32 paramColOff,
+    .param .u32 paramCols)
+{
+    .reg .pred  %p<2>;
+    .reg .u32   %r<16>;
+    .reg .f32   %f<4>;
+    .reg .u64   %rd<8>;
+
+    ld.param.u64 %rd1, [paramSrc];
+    ld.param.u64 %rd2, [paramDst];
+    ld.param.u32 %r1, [paramRows];
+    ld.param.u32 %r2, [paramDstRowStride];
+    ld.param.u32 %r3, [paramColOff];
+    ld.param.u32 %r4, [paramCols];
+
+    // tid = blockIdx.x * 256 + threadIdx.x
+    mov.u32 %r5, %ctaid.x;
+    mov.u32 %r6, %tid.x;
+    shl.b32 %r7, %r5, 8;
+    add.u32 %r8, %r7, %r6;
+
+    // total = rows * cols; if (tid >= total) return
+    mul.lo.u32 %r9, %r1, %r4;
+    setp.ge.u32 %p1, %r8, %r9;
+    @%p1 bra HEADSCATTER_DONE;
+
+    // r = tid / cols; c = tid % cols; src element index is tid itself
+    div.u32 %r10, %r8, %r4;
+    rem.u32 %r11, %r8, %r4;
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+
+    // dstIdx = r*dstRowStride + colOff + c
+    mul.lo.u32 %r12, %r10, %r2;
+    add.u32 %r13, %r12, %r3;
+    add.u32 %r13, %r13, %r11;
+    mul.wide.u32 %rd5, %r13, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    st.global.f32 [%rd6], %f1;
+HEADSCATTER_DONE:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// copy_block_f32 — dst[dstOff + i] = src[srcOff + i]: the flat block copy
+    /// the ladder needs where GpuBuffer has no slicing (sequence assembly from
+    /// prefix/level halves, head-row extraction out of the final LayerNorm
+    /// output, trajectory snapshots). Offsets are float counts. One thread per
+    /// element; grid = ceil(count / 256). Parameters: pointers src, dst (u64),
+    /// then srcOff (u32), dstOff (u32), count (u32).
+    /// </summary>
+    public const string CopyBlockF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry copy_block_f32(
+    .param .u64 paramSrc,
+    .param .u32 paramSrcOff,
+    .param .u64 paramDst,
+    .param .u32 paramDstOff,
+    .param .u32 paramCount)
+{
+    .reg .pred  %p<2>;
+    .reg .u32   %r<12>;
+    .reg .f32   %f<4>;
+    .reg .u64   %rd<8>;
+
+    ld.param.u64 %rd1, [paramSrc];
+    ld.param.u32 %r1, [paramSrcOff];
+    ld.param.u64 %rd2, [paramDst];
+    ld.param.u32 %r2, [paramDstOff];
+    ld.param.u32 %r3, [paramCount];
+
+    // tid = blockIdx.x * 256 + threadIdx.x; if (tid >= count) return
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %tid.x;
+    shl.b32 %r6, %r4, 8;
+    add.u32 %r7, %r6, %r5;
+    setp.ge.u32 %p1, %r7, %r3;
+    @%p1 bra COPYBLOCK_DONE;
+
+    add.u32 %r8, %r7, %r1;
+    add.u32 %r9, %r7, %r2;
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    mul.wide.u32 %rd5, %r9, 4;
+    add.u64 %rd6, %rd2, %rd5;
+    st.global.f32 [%rd6], %f1;
+COPYBLOCK_DONE:
+    ret;
+}
+""";
 }

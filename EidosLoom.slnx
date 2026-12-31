@@ -8,6 +8,7 @@
   <Folder Name="/src/">
     <Project Path="src/EidosLoom.Engine/EidosLoom.Engine.csproj" />
     <Project Path="src/EidosLoom.Backends.Managed/EidosLoom.Backends.Managed.csproj" />
+    <Project Path="src/EidosLoom.Backends.Gpu/EidosLoom.Backends.Gpu.csproj" />
     <Project Path="src/EidosLoom.Gpu/EidosLoom.Gpu.csproj" />
     <Project Path="src/EidosLoom.Model/EidosLoom.Model.csproj" />
   </Folder>
