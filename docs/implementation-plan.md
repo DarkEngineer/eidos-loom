@@ -134,7 +134,8 @@ or native libraries).
 
     Verified live: RTX 3060 (CUDA) + Radeon iGPU (HIP, 12.1 GiB) on the dev Windows box; clean
     fallback on the GPU-less Linux host.
-  * **G2-kernels (phases 1–3j DONE — chunks G + H + J + K + L + M + N + O + P + Q + R + S + T; CUDA
+  * **G2-kernels (phases 1–3k DONE — chunks G + H + J + K + L + M + N + O + P + Q + R + S + T + U;
+    CUDA
     verified on RTX 3060, ROCm on gfx1151):** The inventory showed the dev box has **no CUDA
     toolkit** (no cuBLAS/nvrtc/cudart — bare driver only), so the kernel path pivots to
     **hand-written PTX text** — source, not a binary — JIT-compiled by the user-installed driver via
@@ -278,7 +279,7 @@ or native libraries).
 
     Remaining AMD work: tiled GEMM and the conv-strided parity op via the same hiprtc pattern, then
     the ROCm-backed decode adapter.
-  * **G3 (phases 1–3j DONE — chunks I + J + K + L + S + T):**
+  * **G3 (phases 1–3k DONE — chunks I + J + K + L + S + T + U):**
 
     Batched generation on the managed backend (chunk I) —
     `NextConceptTransformer.EmbedPrefixBatched`/`DecodeLevelBatched` flatten N same-shape sequences
@@ -362,10 +363,32 @@ or native libraries).
     shape, the same FMA-contraction drift pattern; the chunk S numbers reproduced unchanged (conv
     4.578E-005, linear 8.941E-007, area 0.0 bit-exact).
 
-    Remaining before a full GPU *decode*: the CUDA conv-transpose port (mirror ROCm R),
-    conv-strided, and the GPU-backed generator adapter reproducing logits/codes/grid (the CUDA
-    conv1d-same/resample ports landed in chunk S, the TN-GEMM in chunk T; the ROCm counterparts in
-    chunks O/P/Q/R).
+    **Phase 3k (chunk U — DONE):** the CUDA port of the learned level-0 upsampler —
+    `GpuConvTransposeOps.ConvTranspose1dStridedF32` (`conv_transpose1d_strided_f32`), the
+    NVIDIA counterpart to ROCm chunk R: x (inLength, inC) -> y (outLength, outC) with
+    outLength = (inLength-1)*stride + k, torch nn.ConvTranspose1d weight layout (inC,
+    outC, k), a null bias buffer means no bias. New additive type beside the frozen
+    `GpuKernels`/`GpuConvOps`/`GpuResampleOps`/`GpuGemmOps`/`GpuTensorOps` (one new lazy
+    handle on `GpuComputeContext`); the hand-written PTX mirrors the HIP body exactly —
+    one thread per output element (position, channel) gathering every (input position i,
+    tap j = p - i*stride) in [0, k), the tap skip done with the wrapping-u32 unsigned
+    check (`sub.u32` + one `setp.lt.u32`), i-then-c accumulation with `fma.rn.f32` —
+    with the identical parameter byte layout (x/w/bias/y as u64, then inLength/inC/
+    stride/outC/k/outLength as i32), so only FMA contraction can differ from the managed
+    oracle (gated 1e-3, not bitwise). 1 detection-gated fact over 4 shapes (the real
+    1->89 @ 256ch upsampler, an overlapping k>stride case, a no-bias case, an inC !=
+    outC case) no-ops cleanly off-device; suite **173/173** on the agent.
+
+    LIVE-VERIFIED on the RTX 3060 (driver 621.47): JIT clean, probe max_abs_err
+    **1.526E-005** on the real upsampler shape (1 -> 89, k = stride = 89, 256 channels,
+    learned bias) — ROCm chunk R measured 1.907E-005 on the same shape, the same
+    FMA-contraction drift pattern; the chunk S/T probe numbers reproduced unchanged (conv
+    4.578E-005, linear 8.941E-007, area 0.0 bit-exact, TN-GEMM 7.629E-006).
+
+    Remaining before a full GPU *decode*: the CUDA conv-strided parity op and the GPU-backed
+    generator adapter reproducing logits/codes/grid (the CUDA conv1d-same/resample ports landed
+    in chunk S, the TN-GEMM in chunk T, the conv-transpose port in chunk U; the ROCm counterparts
+    in chunks O/P/Q/R).
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
