@@ -458,6 +458,21 @@ or native libraries).
     adapter fact passed in 1 s on the RTX 3060 against the managed reference —
     codes exact, logits and zhats inside their gates, reference grid out of the
     GPU run's own final latent. The G3 backend is device-complete.
+
+* **Phase 3n — ROCm/HIP glue kernels (chunk X).** The decode-ladder glue ops got
+  their AMD path: `bias_add`, `scale`, `affine2` (fmaf chain — bitwise with the
+  power-of-two constants), `head_gather`, `head_scatter` and `copy_block` as
+  self-contained hiprtc sources mirroring the CUDA PTX bodies exactly (same tid
+  mapping, same single-rounding blend). New additive types `RocmElementwiseOps`
+  / `RocmCopyOps` beside the frozen surfaces; `RocmComputeContext` gained six
+  lazy kernel handles (+36/0 additive, diff-verified). Six new parity facts
+  (suite 187/187 on the agent — the ROCm facts no-op there: no ROCm userspace).
+  Device-verified on the llama LXC (gfx1151, HIP 7.17): all 24 ROCm facts pass.
+  The first llama run surfaced a test-side allocator artifact — the copy tests
+  compared the full dst buffer while the kernels only write their defined
+  regions, and fresh AMD allocations are not zeroed (the CUDA ones happened to
+  be); the tests now zero-fill dst (ROCm + CUDA). The ROCm decode adapter can
+  now use the full ladder kernel set on AMD.
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
