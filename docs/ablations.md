@@ -1,14 +1,14 @@
 # Ablations & Production Decision Inputs (Phase 4 — engine-side slice)
 
 Phase 4 of the plan has three tasks. This document covers the two that are
-measurable **without model weights** (simulated backend); the third is blocked
-and listed explicitly at the end.
+measurable **without model weights** (simulated backend) plus the quantization
+ablation, now measured on the real checkpoint. One task remains blocked.
 
 | Plan task | Status here |
 |---|---|
 | Variable-length response analysis (padding/bucketing overhead) | ✅ Measured below |
 | Production decision vs mature NTP engines | 🟡 Structural comparison below; real latency/quality gate blocked |
-| Separate per-component quantization (generator vs frozen VQ/decoder) | ⛔ Blocked — requires real weights + ONNX backend |
+| Separate per-component quantization (generator vs frozen VQ/decoder) | ✅ Measured in §5 (real weights, simulated quantization) |
 
 All numbers: BenchmarkDotNet 0.16.0-preview.2, `ShortRun` job (3 warmup + 3
 iterations), .NET 11.0.0, simulated backend, 2026-12-26. Methodology and the
@@ -107,16 +107,73 @@ Decision inputs to measure with the real backend on the target workload:
 **NO-GO triggers:** quality gap > 10%; memory > 2×; speedup < 2× after ONNX
 integration; or codebook/decoder quantization (8-bit) degrading perplexity
 > 10% — the plan's stated sensitivity of reconstruction quality to VQ
-precision.
+precision. *Measured proxy (chunk Z, §5): the codebook is indeed the sensitive
+component — int8 VQ degrades 6–7% of intermediate codes (under the 10%
+trigger, margin thin) while the final grid survives on the measured workload.*
 
 ## 4. Blocked items (require HF weights + ONNX backend)
 
-1. **Separate per-component quantization ablation** — generator (transformer)
-   vs frozen VQ/decoder at reduced precision; export `tokenizer.pt` /
-   `generator.pt` from `hazyresearch/ncm-checkpoints`, quantize each
-   component independently, measure reconstruction accuracy + perplexity delta.
+1. ~~**Separate per-component quantization ablation**~~ — **DONE** (§5, chunk
+   Z): measured on the real checkpoint with simulated quantization; the ONNX
+   backend turned out not to be a prerequisite for the quality question.
 2. **Real NTP latency comparison** — replace `NtpBaseline`'s simulated step
    with a mature NTP engine (e.g. llama.cpp / ONNX Runtime AR baseline) and
    re-run the §2 table for production numbers.
 3. **Quality gates** — perplexity/eval harness for criterion 3.
 4. **Peak VRAM** — measurable only on the GPU ONNX backend (criterion 4).
+
+## 5. Per-component quantization ablation (measured — chunk Z)
+
+The plan's per-component quantization question — "check the impact of reduced
+precision independently for the generator (Transformer) and the frozen
+VQ/decoder" — is now measured on the real sudoku/easy checkpoint.
+
+**Method.** Simulated quantization: tensors are quantized and dequantized back
+to F32 (symmetric int8 per-tensor / per-channel, or fp16), and the unchanged
+fp32 managed ladder runs on them — so the table isolates the *weight*-precision
+effect alone, before any int8/fp16 kernel (G4) is committed. One component
+group quantized at a time; 322 greedy positions across 12 levels; one prefix;
+Debug build; agent host. Reproduce with
+`EIDOSLOOM_ABLATION=1 dotnet test --filter FullyQualifiedName~QuantizationAblation`.
+
+| Config | Codes preserved | Max logit drift | Max z-hat drift | Grid | Wall |
+|---|---:|---:|---:|---|---:|
+| fp32 baseline (sanity) | 100.00% | 3.76E-05 | 1.72E-05 | exact | 29.5 s |
+| fp16 generator | 100.00% | 7.25E-03 | 4.95E-04 | exact | 29.5 s |
+| int8 per-tensor generator | 99.07% | 4.54E-01 | 6.37E-02 | exact | 29.4 s |
+| int8 per-channel generator | 100.00% | 3.83E-01 | 2.70E-02 | exact | 29.4 s |
+| int8 per-tensor VQ (codebook+Phi) | 92.55% | 1.04E+01 | 7.56E-01 | exact | 29.2 s |
+| int8 per-channel VQ (codebook+Phi) | 93.79% | 3.07E+00 | 5.64E-01 | exact | 29.2 s |
+| int8 per-tensor decoder | 100.00% | 3.76E-05 | 1.72E-05 | exact | 29.3 s |
+| int8 per-tensor all | 92.24% | 1.03E+01 | 7.55E-01 | exact | 29.3 s |
+
+The baseline drift floor (3.76E-05) is the JSON dump precision of the
+committed reference logits, not engine drift. Wall times are identical across
+configs by construction — simulated quantization runs the same fp32 compute;
+the latency win requires the real G4 kernels.
+
+**Findings:**
+
+1. **fp16 on the generator is decision-lossless**: 100% codes, exact grid,
+   logit drift ~7e-3 (11-bit mantissa). The safe precision cut.
+2. **int8 per-channel generator is also decision-lossless on this workload**
+   (100% codes, exact grid); per-tensor loses 3 of 322 codes (99.07%) yet
+   still decodes to the exact grid.
+3. **The codebook is the sensitive component, as the plan predicted**: int8 VQ
+   degrades 6.2–7.5% of intermediate codes (92.5–93.8% preserved). The final
+   grid nevertheless survives here — the §3 NO-GO trigger (codebook/decoder
+   8-bit degrading quality > 10%) is not tripped on the codes metric, but the
+   margin is thin and workload-dependent.
+4. **The frozen decoder tolerates int8 with zero output change** (grid exact;
+   generator metrics untouched by construction — the decoder runs only at
+   final decode).
+5. **Worst case (everything int8): the grid is still exact** — 92.24% codes.
+
+**Go/no-go input.** GO for fp16 generator kernels (lossless) and int8
+per-channel generator kernels (lossless here; the usual int8 GEMM speedup
+potential to be measured with the G4 kernels). Keep the VQ codebook/Phi in
+fp32/fp16 (sensitivity); int8 decoder acceptable on this workload, unproven
+elsewhere. **Caveats:** single workload (sudoku/easy), single prefix, Debug
+build; the perplexity gate (criterion 3) still needs the corpus harness (§4
+item 3) before a production decision — the grid-exact result on one puzzle is
+not a distribution proof.

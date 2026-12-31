@@ -102,6 +102,12 @@ or native libraries).
   fragmentation, structural NCM-vs-NTP NFE comparison and proposed go/no-go criteria in
   [`docs/ablations.md`](ablations.md). Quantization ablation, real NTP latency and quality gates
   require real weights (see Phase 5).
+* **Status (2026-12-31):** quantization ablation measured (chunk Z, §5 of
+  [`docs/ablations.md`](ablations.md)) — simulated int8/fp16 on the real
+  checkpoint: fp16 and int8-per-channel generator decision-lossless (100%
+  codes, exact grid), codebook sensitive as predicted (int8 VQ degrades
+  6–7% of codes, grid survives), int8 decoder output-neutral. Remaining
+  Phase 4 gates (real NTP latency, perplexity harness, peak VRAM) still open.
 
 ### Phase 5: Production backend — pure-managed NCM models (no external runtime dependencies)
 * **Goal:** run real NCM checkpoints inside .NET with **zero external runtime dependencies**
