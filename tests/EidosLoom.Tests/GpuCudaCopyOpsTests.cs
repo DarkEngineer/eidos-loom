@@ -93,6 +93,9 @@ public class GpuCudaCopyOpsTests
 
                 using GpuBuffer deviceSrc = GpuBuffer.Allocate(context, rows * cols);
                 using GpuBuffer deviceDst = GpuBuffer.Allocate(context, rows * dstStride);
+                // Zero-fill dst: the kernel only writes the scattered columns; fresh device
+                // allocations are not contractually zeroed, so the unwritten cells get 0.
+                deviceDst.UploadFrom(new float[rows * dstStride]);
                 deviceSrc.UploadFrom(src);
 
                 GpuCopyOps.HeadScatterF32(context, deviceSrc, deviceDst, rows, dstStride, colOff, cols);
@@ -132,6 +135,9 @@ public class GpuCudaCopyOpsTests
 
                 using GpuBuffer deviceSrc = GpuBuffer.Allocate(context, srcLen);
                 using GpuBuffer deviceDst = GpuBuffer.Allocate(context, dstOff + count);
+                // Zero-fill dst: the kernel only writes [dstOff, dstOff+count); fresh device
+                // allocations are not contractually zeroed, so the cells before the block get 0.
+                deviceDst.UploadFrom(new float[dstOff + count]);
                 deviceSrc.UploadFrom(src);
 
                 GpuCopyOps.CopyBlockF32(context, deviceSrc, srcOff, deviceDst, dstOff, count);

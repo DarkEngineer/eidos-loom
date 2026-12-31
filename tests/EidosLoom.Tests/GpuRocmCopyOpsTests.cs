@@ -94,6 +94,10 @@ public class GpuRocmCopyOpsTests
 
                 using RocmBuffer deviceSrc = RocmBuffer.Allocate(context, rows * cols);
                 using RocmBuffer deviceDst = RocmBuffer.Allocate(context, rows * dstStride);
+                // Zero-fill dst: device memory is not zeroed on the AMD path, and the
+                // kernel only writes the scattered columns — the unwritten cells must be
+                // deterministic (0) for the full-buffer comparison.
+                deviceDst.UploadFrom(new float[rows * dstStride]);
                 deviceSrc.UploadFrom(src);
 
                 RocmCopyOps.HeadScatterF32(context, deviceSrc, deviceDst, rows, dstStride, colOff, cols);
@@ -133,6 +137,9 @@ public class GpuRocmCopyOpsTests
 
                 using RocmBuffer deviceSrc = RocmBuffer.Allocate(context, srcLen);
                 using RocmBuffer deviceDst = RocmBuffer.Allocate(context, dstOff + count);
+                // Zero-fill dst: the kernel only writes [dstOff, dstOff+count); the cells
+                // before the block are device memory and not zeroed on the AMD path.
+                deviceDst.UploadFrom(new float[dstOff + count]);
                 deviceSrc.UploadFrom(src);
 
                 RocmCopyOps.CopyBlockF32(context, deviceSrc, srcOff, deviceDst, dstOff, count);
