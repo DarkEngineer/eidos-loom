@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>adaptprobe</AssemblyName>
+    <RootNamespace>AdaptProbe</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/EidosLoom.Model/EidosLoom.Model.csproj" />
+    <ProjectReference Include="../../src/EidosLoom.Backends.Gpu/EidosLoom.Backends.Gpu.csproj" />
+  </ItemGroup>
+
+</Project>
