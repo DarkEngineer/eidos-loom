@@ -28,6 +28,7 @@ public sealed class GpuComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _linearResampleFunction;
     private readonly Lazy<UIntPtr> _areaResampleFunction;
     private readonly Lazy<UIntPtr> _matMulTransposedBFunction;
+    private readonly Lazy<UIntPtr> _matMulTransposedBTiledFunction;
     private readonly Lazy<UIntPtr> _convTransposeStridedFunction;
     private readonly Lazy<UIntPtr> _convStridedFunction;
     private readonly Lazy<UIntPtr> _biasAddFunction;
@@ -96,6 +97,9 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _matMulTransposedBFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.MatMulTransposedBF32, "matmul_transposed_b_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _matMulTransposedBTiledFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.MatMulTransposedBF32Tiled, "matmul_transposed_b_f32_tiled"),
             LazyThreadSafetyMode.ExecutionAndPublication);
         _convTransposeStridedFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.ConvTranspose1dStridedF32, "conv_transpose1d_strided_f32"),
@@ -232,6 +236,8 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr AreaResampleFunction => _areaResampleFunction.Value;
 
     internal UIntPtr MatMulTransposedBFunction => _matMulTransposedBFunction.Value;
+
+    internal UIntPtr MatMulTransposedBTiledFunction => _matMulTransposedBTiledFunction.Value;
 
     internal UIntPtr ConvTransposeStridedFunction => _convTransposeStridedFunction.Value;
 

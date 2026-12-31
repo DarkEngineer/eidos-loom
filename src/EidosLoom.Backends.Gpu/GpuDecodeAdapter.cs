@@ -224,11 +224,11 @@ public sealed class GpuDecodeAdapter : IDisposable
 
         s.Ids.UploadFrom(idBits);
         GpuTensorOps.EmbeddingF32(_context, _encWte, s.Ids, s.ZPrefix, _p, _c);
-        GpuGemmOps.MatMulTransposedBF32(_context, s.ZPrefix, _wte, s.PrefixEmb, _p, _c, _g);
+        GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.ZPrefix, _wte, s.PrefixEmb, _p, _c, _g);
         GpuElementwiseOps.BiasAddF32(_context, s.PrefixEmb, _wteB, s.PrefixEmb, _p, _g);
 
         // ---- level 0: learned query token, no autoregressive input ----
-        GpuGemmOps.MatMulTransposedBF32(_context, _l0q, _wte, s.Q0, 1, _c, _g);
+        GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, _l0q, _wte, s.Q0, 1, _c, _g);
         GpuElementwiseOps.BiasAddF32(_context, s.Q0, _wteB, s.Q0, 1, _g);
         GpuElementwiseOps.Affine2F32(_context, s.Q0, _wleRows[0], 1.0f, 1.0f, s.Q0, _g);
         AssembleH(s, s.Q0, 1);
@@ -265,7 +265,7 @@ public sealed class GpuDecodeAdapter : IDisposable
 
             // area downsample -> wte projection -> per-position level embeddings
             GpuResampleOps.InterpolateAreaF32(_context, s.ZHat, s.X, _l, len, _c);
-            GpuGemmOps.MatMulTransposedBF32(_context, s.X, _wte, s.LevelEmb, len, _c, _g);
+            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.X, _wte, s.LevelEmb, len, _c, _g);
             GpuElementwiseOps.BiasAddF32(_context, s.LevelEmb, _wteB, s.LevelEmb, len, _g);
             GpuElementwiseOps.Affine2F32(_context, s.LevelEmb, _wleRows[nextLevel], 1.0f, 1.0f, s.LevelEmb, len * _g);
 
@@ -349,7 +349,7 @@ public sealed class GpuDecodeAdapter : IDisposable
         {
             // ---- attention sub-layer: LN -> attention -> residual ----
             GpuTensorOps.LayerNormF32(_context, s.H, _ln1w[b], _ln1b[b], s.Ln1, t, _g, NormEps);
-            GpuGemmOps.MatMulTransposedBF32(_context, s.Ln1, _qkvW[b], s.Qkv, t, _g, 3 * _g);
+            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.Ln1, _qkvW[b], s.Qkv, t, _g, 3 * _g);
             GpuElementwiseOps.BiasAddF32(_context, s.Qkv, _qkvB[b], s.Qkv, t, 3 * _g);
 
             for (int head = 0; head < _nh; head++)
@@ -364,23 +364,23 @@ public sealed class GpuDecodeAdapter : IDisposable
                 GpuTensorOps.RopeApplyF32(_context, s.Qn, _cos[levelIdx], _sin[levelIdx], s.QRot, t, _hd);
                 GpuTensorOps.RopeApplyF32(_context, s.Kn, _cos[levelIdx], _sin[levelIdx], s.KRot, t, _hd);
 
-                GpuGemmOps.MatMulTransposedBF32(_context, s.QRot, s.KRot, s.Scores, t, _hd, t);
+                GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.QRot, s.KRot, s.Scores, t, _hd, t);
                 GpuElementwiseOps.Affine2F32(_context, s.Scores, _mask[levelIdx], _attnScale, 1.0f, s.Scores, t * t);
                 GpuTensorOps.SoftmaxRowsF32(_context, s.Scores, s.Probs, t, t);
-                GpuKernels.SgemmF32Nn(_context, s.Probs, s.Vh, s.VOut, t, _hd, t);
+                GpuKernels.SgemmF32NnTiled(_context, s.Probs, s.Vh, s.VOut, t, _hd, t);
                 GpuCopyOps.HeadScatterF32(_context, s.VOut, s.AttnOut, t, _g, qOff, _hd);
             }
 
-            GpuGemmOps.MatMulTransposedBF32(_context, s.AttnOut, _cpW[b], s.MlpOut, t, _g, _g);
+            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.AttnOut, _cpW[b], s.MlpOut, t, _g, _g);
             GpuElementwiseOps.BiasAddF32(_context, s.MlpOut, _cpB[b], s.MlpOut, t, _g);
             GpuElementwiseOps.Affine2F32(_context, s.H, s.MlpOut, 1.0f, 1.0f, s.H, t * _g);
 
             // ---- MLP sub-layer: LN -> fc -> exact GELU -> proj -> residual ----
             GpuTensorOps.LayerNormF32(_context, s.H, _ln2w[b], _ln2b[b], s.Ln2, t, _g, NormEps);
-            GpuGemmOps.MatMulTransposedBF32(_context, s.Ln2, _fcW[b], s.Fc, t, _g, _m);
+            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.Ln2, _fcW[b], s.Fc, t, _g, _m);
             GpuElementwiseOps.BiasAddF32(_context, s.Fc, _fcB[b], s.Fc, t, _m);
             GpuTensorOps.GeluF32(_context, s.Fc, s.GeluOut, t * _m);
-            GpuGemmOps.MatMulTransposedBF32(_context, s.GeluOut, _mpW[b], s.MlpOut, t, _m, _g);
+            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.GeluOut, _mpW[b], s.MlpOut, t, _m, _g);
             GpuElementwiseOps.BiasAddF32(_context, s.MlpOut, _mpB[b], s.MlpOut, t, _g);
             GpuElementwiseOps.Affine2F32(_context, s.H, s.MlpOut, 1.0f, 1.0f, s.H, t * _g);
         }
@@ -397,7 +397,7 @@ public sealed class GpuDecodeAdapter : IDisposable
         GpuCopyOps.CopyBlockF32(_context, s.HLn, _p * _g, s.HeadIn, 0, len * _g);
 
         GpuBuffer logits = s.LogitsPerLevel[level];
-        GpuGemmOps.MatMulTransposedBF32(_context, s.HeadIn, _headW[level], logits, len, _g, _cb);
+        GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.HeadIn, _headW[level], logits, len, _g, _cb);
         GpuElementwiseOps.BiasAddF32(_context, logits, _headB[level], logits, len, _cb);
 
         // codes (u32 on device — bit-cast on download)
