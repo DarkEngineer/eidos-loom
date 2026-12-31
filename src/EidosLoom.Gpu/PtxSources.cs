@@ -1180,6 +1180,249 @@ EXIT:
 }
 """;
 
+    /// <summary>
+    /// qkv_prep_f32 — fused attention prep (chunk AB-1): the per-head QKV gather +
+    /// q/k RMSNorm + rope sequence (7 launches per head — the decode ladder's
+    /// launch-count driver) in ONE launch. One thread per (row, head) item
+    /// (items = t*nh): gathers the q/k/v rows from the fused (t, 3g) [q|k|v]
+    /// buffer, applies the shipped rmsnorm_f32 math (y = x/sqrt(mean(x^2)+eps)*w)
+    /// and rope_apply split-half rotation (y[d] = x[d]*cos[d] + rot*sin[d], rot =
+    /// d&lt;half ? -x[d+half] : x[d-half]) to q and k, and copies v through. Outputs
+    /// are head-major (nh, t, hd) so the per-head scores/pv GEMMs keep reading
+    /// contiguous (t, hd) operands. Parameters: 8 pointers (qkv, qnW, knW, cos,
+    /// sin, qOut, kOut, vOut — u64), then t, g, hd, nh (u32), then eps (f32).
+    /// Launched 1-D with ceil(t*nh/256) blocks.
+    /// </summary>
+    public const string QkvPrepF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry qkv_prep_f32(
+    .param .u64 paramQkv,
+    .param .u64 paramQnW,
+    .param .u64 paramKnW,
+    .param .u64 paramCos,
+    .param .u64 paramSin,
+    .param .u64 paramQOut,
+    .param .u64 paramKOut,
+    .param .u64 paramVOut,
+    .param .u32 paramT,
+    .param .u32 paramG,
+    .param .u32 paramHd,
+    .param .u32 paramNh,
+    .param .f32 paramEps)
+{
+    .reg .pred %p<8>;
+    .reg .u32  %r<32>;
+    .reg .f32  %f<28>;
+    .reg .u64  %rd<20>;
+
+    ld.param.u64 %rd1, [paramQkv];
+    ld.param.u64 %rd2, [paramQnW];
+    ld.param.u64 %rd3, [paramKnW];
+    ld.param.u64 %rd4, [paramCos];
+    ld.param.u64 %rd5, [paramSin];
+    ld.param.u64 %rd6, [paramQOut];
+    ld.param.u64 %rd7, [paramKOut];
+    ld.param.u64 %rd8, [paramVOut];
+    ld.param.u32 %r1, [paramT];
+    ld.param.u32 %r2, [paramG];
+    ld.param.u32 %r3, [paramHd];
+    ld.param.u32 %r4, [paramNh];
+    ld.param.f32 %f1, [paramEps];
+
+    // ---- one thread per (row, head) item ----
+    mov.u32 %r9, %ctaid.x;
+    shl.b32 %r9, %r9, 8;
+    mov.u32 %r10, %tid.x;
+    add.u32 %r10, %r10, %r9;        // item
+    mul.lo.u32 %r11, %r1, %r4;      // items = t * nh
+    setp.ge.u32 %p1, %r10, %r11;
+    @%p1 bra EXIT;
+
+    div.u32 %r12, %r10, %r4;        // row
+    mul.lo.u32 %r13, %r12, %r4;
+    sub.u32 %r14, %r10, %r13;       // head
+
+    // qBase = row*3g + head*hd; kBase = qBase + g; vBase = qBase + 2g
+    add.u32 %r15, %r2, %r2;         // 2g
+    add.u32 %r15, %r15, %r2;        // 3g
+    mul.lo.u32 %r16, %r12, %r15;    // row*3g
+    mul.lo.u32 %r17, %r14, %r3;     // head*hd
+    add.u32 %r18, %r16, %r17;       // qBase
+    add.u32 %r19, %r18, %r2;        // kBase
+    add.u32 %r20, %r19, %r2;        // vBase
+
+    // outBase = (head*t + row)*hd (head-major outputs)
+    mul.lo.u32 %r21, %r14, %r1;
+    add.u32 %r21, %r21, %r12;
+    mul.lo.u32 %r21, %r21, %r3;
+
+    // rope table row base = row*hd; half = hd/2; half in bytes
+    mul.lo.u32 %r22, %r12, %r3;
+    shr.u32 %r23, %r3, 1;
+    mul.wide.u32 %rd15, %r23, 4;    // halfByte
+
+    // ================= Q: sum of squares =================
+    mul.wide.u32 %rd9, %r18, 4;
+    add.u64 %rd9, %rd1, %rd9;       // qAddr walk
+    mov.f32 %f2, 0f00000000;        // acc
+    mov.u32 %r24, 0;                // d
+Q_SQ:
+    ld.global.f32 %f3, [%rd9];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+    add.u64 %rd9, %rd9, 4;
+    add.u32 %r24, %r24, 1;
+    setp.lt.u32 %p2, %r24, %r3;
+    @%p2 bra Q_SQ;
+
+    // inv = 1 / sqrt(acc/hd + eps)  (same math as rmsnorm_f32)
+    cvt.rn.f32.u32 %f4, %r3;
+    div.rn.f32 %f5, %f2, %f4;
+    add.f32 %f5, %f5, %f1;
+    sqrt.rn.f32 %f5, %f5;
+    mov.f32 %f6, 0f3F800000;
+    div.rn.f32 %f6, %f6, %f5;       // inv
+
+    // ================= Q: rope pairs (p = 0..half-1) =================
+    mul.wide.u32 %rd16, %r22, 4;    // rope row byte offset
+    mul.wide.u32 %rd17, %r21, 4;    // out base byte offset
+    mov.u32 %r25, 0;                // p
+Q_ROPE:
+    mul.wide.u32 %rd9, %r25, 4;     // p in bytes
+    // q1 = qkv[qBase+p], q2 = qkv[qBase+p+half]
+    add.u32 %r26, %r18, %r25;
+    add.u32 %r27, %r26, %r23;
+    mul.wide.u32 %rd10, %r26, 4;
+    mul.wide.u32 %rd11, %r27, 4;
+    add.u64 %rd12, %rd1, %rd10;
+    add.u64 %rd13, %rd1, %rd11;
+    ld.global.f32 %f7, [%rd12];     // q1 raw
+    ld.global.f32 %f8, [%rd13];     // q2 raw
+    // w1 = qnW[p], w2 = qnW[p+half]
+    add.u64 %rd12, %rd2, %rd9;
+    add.u64 %rd13, %rd12, %rd15;
+    ld.global.f32 %f9, [%rd12];
+    ld.global.f32 %f10, [%rd13];
+    // n1 = q1*inv*w1, n2 = q2*inv*w2
+    mul.f32 %f11, %f7, %f6;
+    mul.f32 %f11, %f11, %f9;
+    mul.f32 %f12, %f8, %f6;
+    mul.f32 %f12, %f12, %f10;
+    // c1/c2 = cos[ropeBase+p / +half], s1/s2 = sin[...]
+    add.u64 %rd12, %rd4, %rd16;
+    add.u64 %rd13, %rd12, %rd9;
+    add.u64 %rd14, %rd13, %rd15;
+    ld.global.f32 %f13, [%rd13];    // c1
+    ld.global.f32 %f14, [%rd14];    // c2
+    add.u64 %rd12, %rd5, %rd16;
+    add.u64 %rd13, %rd12, %rd9;
+    add.u64 %rd14, %rd13, %rd15;
+    ld.global.f32 %f15, [%rd13];    // s1
+    ld.global.f32 %f16, [%rd14];    // s2
+    // y1 = n1*c1 - n2*s1 ; y2 = n2*c2 + n1*s2  (rope_apply split-half)
+    mul.f32 %f17, %f11, %f13;
+    mul.f32 %f18, %f12, %f15;
+    sub.f32 %f17, %f17, %f18;
+    mul.f32 %f18, %f12, %f14;
+    fma.rn.f32 %f19, %f11, %f16, %f18;
+    // store qOut[outBase+p], qOut[outBase+p+half]
+    add.u64 %rd12, %rd6, %rd17;
+    add.u64 %rd13, %rd12, %rd9;
+    add.u64 %rd14, %rd13, %rd15;
+    st.global.f32 [%rd13], %f17;
+    st.global.f32 [%rd14], %f19;
+
+    add.u32 %r25, %r25, 1;
+    setp.lt.u32 %p3, %r25, %r23;
+    @%p3 bra Q_ROPE;
+
+    // ================= K: sum of squares =================
+    mul.wide.u32 %rd9, %r19, 4;
+    add.u64 %rd9, %rd1, %rd9;       // kAddr walk
+    mov.f32 %f2, 0f00000000;
+    mov.u32 %r24, 0;
+K_SQ:
+    ld.global.f32 %f3, [%rd9];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+    add.u64 %rd9, %rd9, 4;
+    add.u32 %r24, %r24, 1;
+    setp.lt.u32 %p2, %r24, %r3;
+    @%p2 bra K_SQ;
+
+    cvt.rn.f32.u32 %f4, %r3;
+    div.rn.f32 %f5, %f2, %f4;
+    add.f32 %f5, %f5, %f1;
+    sqrt.rn.f32 %f5, %f5;
+    mov.f32 %f6, 0f3F800000;
+    div.rn.f32 %f6, %f6, %f5;       // inv_k (f6 reset to 1.0 — it held inv_q)
+
+    // ================= K: rope pairs =================
+    mov.u32 %r25, 0;
+K_ROPE:
+    mul.wide.u32 %rd9, %r25, 4;
+    add.u32 %r26, %r19, %r25;
+    add.u32 %r27, %r26, %r23;
+    mul.wide.u32 %rd10, %r26, 4;
+    mul.wide.u32 %rd11, %r27, 4;
+    add.u64 %rd12, %rd1, %rd10;
+    add.u64 %rd13, %rd1, %rd11;
+    ld.global.f32 %f7, [%rd12];
+    ld.global.f32 %f8, [%rd13];
+    add.u64 %rd12, %rd3, %rd9;      // knW
+    add.u64 %rd13, %rd12, %rd15;
+    ld.global.f32 %f9, [%rd12];
+    ld.global.f32 %f10, [%rd13];
+    mul.f32 %f11, %f7, %f6;
+    mul.f32 %f11, %f11, %f9;
+    mul.f32 %f12, %f8, %f6;
+    mul.f32 %f12, %f12, %f10;
+    add.u64 %rd12, %rd4, %rd16;
+    add.u64 %rd13, %rd12, %rd9;
+    add.u64 %rd14, %rd13, %rd15;
+    ld.global.f32 %f13, [%rd13];
+    ld.global.f32 %f14, [%rd14];
+    add.u64 %rd12, %rd5, %rd16;
+    add.u64 %rd13, %rd12, %rd9;
+    add.u64 %rd14, %rd13, %rd15;
+    ld.global.f32 %f15, [%rd13];
+    ld.global.f32 %f16, [%rd14];
+    mul.f32 %f17, %f11, %f13;
+    mul.f32 %f18, %f12, %f15;
+    sub.f32 %f17, %f17, %f18;
+    mul.f32 %f18, %f12, %f14;
+    fma.rn.f32 %f19, %f11, %f16, %f18;
+    add.u64 %rd12, %rd7, %rd17;
+    add.u64 %rd13, %rd12, %rd9;
+    add.u64 %rd14, %rd13, %rd15;
+    st.global.f32 [%rd13], %f17;
+    st.global.f32 [%rd14], %f19;
+
+    add.u32 %r25, %r25, 1;
+    setp.lt.u32 %p3, %r25, %r23;
+    @%p3 bra K_ROPE;
+
+    // ================= V: plain gather copy =================
+    mul.wide.u32 %rd9, %r20, 4;
+    add.u64 %rd10, %rd1, %rd9;      // vAddr walk
+    mul.wide.u32 %rd9, %r21, 4;
+    add.u64 %rd11, %rd8, %rd9;      // vOut walk
+    mov.u32 %r24, 0;
+V_COPY:
+    ld.global.f32 %f3, [%rd10];
+    st.global.f32 [%rd11], %f3;
+    add.u64 %rd10, %rd10, 4;
+    add.u64 %rd11, %rd11, 4;
+    add.u32 %r24, %r24, 1;
+    setp.lt.u32 %p2, %r24, %r3;
+    @%p2 bra V_COPY;
+
+EXIT:
+    ret;
+}
+""";
+
     // -----------------------------------------------------------------------
     // argmax_rows (Chunk L): per-row first-max index (DenseOps.ArgMaxRows).
     // out[row] = the smallest column index attaining the row maximum — ties

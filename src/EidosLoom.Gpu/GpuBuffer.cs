@@ -4,11 +4,14 @@ namespace EidosLoom.Gpu;
 /// A device-memory allocation (chunk G). Upload/download re-bind the owning context on
 /// the calling thread first; callers must Synchronize the context before downloading
 /// results a kernel produced. Thread-safe: the handle is immutable and the driver
-/// serializes memory calls per context.
+/// serializes memory calls per context. Chunk AB-1 adds non-owning views
+/// (<see cref="ViewAtByteOffset"/>) so head-major kernel outputs can feed per-head
+/// kernel operands without extra allocations.
 /// </summary>
 public sealed class GpuBuffer : IDisposable
 {
     private readonly GpuComputeContext _owner;
+    private readonly bool _ownsAllocation;
     private bool _disposed;
 
     /// <summary>Opaque device pointer (driver handle), usable as a kernel parameter.</summary>
@@ -17,11 +20,12 @@ public sealed class GpuBuffer : IDisposable
     /// <summary>Allocation size in bytes.</summary>
     public long LengthBytes { get; }
 
-    private GpuBuffer(GpuComputeContext owner, UIntPtr devicePointer, long lengthBytes)
+    private GpuBuffer(GpuComputeContext owner, UIntPtr devicePointer, long lengthBytes, bool ownsAllocation)
     {
         _owner = owner;
         DevicePointer = devicePointer;
         LengthBytes = lengthBytes;
+        _ownsAllocation = ownsAllocation;
     }
 
     /// <summary>Allocates space for <paramref name="floatCount"/> floats on the context's device.</summary>
@@ -38,7 +42,28 @@ public sealed class GpuBuffer : IDisposable
             throw new InvalidOperationException($"cuMemAlloc failed ({GpuComputeContext.DescribeError(context.Api, status)})");
         }
 
-        return new GpuBuffer(context, devicePointer, bytes);
+        return new GpuBuffer(context, devicePointer, bytes, ownsAllocation: true);
+    }
+
+    /// <summary>
+    /// Non-owning view onto this buffer's device memory: <see cref="DevicePointer"/>
+    /// advanced by <paramref name="byteOffset"/>, <see cref="LengthBytes"/> clamped to
+    /// the parent's remaining size. Disposing the view never frees the parent's
+    /// allocation (chunk AB-1: head-major (nh, t, hd) prep outputs fed to per-head
+    /// GEMM operands as contiguous (t, hd) windows without extra allocations). Views
+    /// share the parent's device memory and lifetime; they are for kernel operands.
+    /// </summary>
+    public GpuBuffer ViewAtByteOffset(long byteOffset)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(byteOffset);
+        if (byteOffset > LengthBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(byteOffset), "the offset exceeds the buffer size");
+        }
+
+        UIntPtr shifted = (UIntPtr)((ulong)DevicePointer.ToUInt64() + (ulong)byteOffset);
+        return new GpuBuffer(_owner, shifted, LengthBytes - byteOffset, ownsAllocation: false);
     }
 
     /// <summary>Host → device copy of the whole buffer (floats, row-major).</summary>
@@ -81,7 +106,7 @@ public sealed class GpuBuffer : IDisposable
         }
     }
 
-    /// <summary>Frees the device allocation (best effort).</summary>
+    /// <summary>Frees the device allocation (best effort). Non-owning views are no-ops.</summary>
     public void Dispose()
     {
         if (_disposed)
@@ -89,18 +114,19 @@ public sealed class GpuBuffer : IDisposable
             return;
         }
 
-        try
+        if (_ownsAllocation)
         {
-            _owner.Bind();
-            _owner.Api.MemFree(DevicePointer);
+            try
+            {
+                _owner.Bind();
+                _owner.Api.MemFree(DevicePointer);
+            }
+            catch (Exception)
+            {
+                // Best-effort teardown.
+            }
         }
-        catch (Exception)
-        {
-            // Best-effort teardown.
-        }
-        finally
-        {
-            _disposed = true;
-        }
+
+        _disposed = true;
     }
 }

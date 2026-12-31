@@ -338,10 +338,13 @@ public sealed class GpuDecodeAdapter : IDisposable
 
     /// <summary>
     /// The 8 transformer blocks for t rows (RunBlocks): per layer, attention
-    /// sub-layer (LN -> fused QKV -> per-head gather/rmsnorm/rope/scores/
-    /// mask-scale/softmax/context/scatter -> c_proj -> residual) then MLP
+    /// sub-layer (LN -> fused QKV -> fused gather/rmsnorm/rope prep -> per-head
+    /// scores/mask-scale/softmax/context/scatter -> c_proj -> residual) then MLP
     /// sub-layer (LN -> fc -> GELU -> proj -> residual). The rope tables and
-    /// mask are the precomputed per-level buffers.
+    /// mask are the precomputed per-level buffers. Chunk AB-1 collapsed the
+    /// per-head gather/rmsnorm/rope sequence (56 launches per layer — the
+    /// ladder's launch-count driver, measured at ~13.25 us/launch) into one
+    /// fused prep launch with head-major outputs.
     /// </summary>
     private void RunBlocks(Scratch s, int levelIdx, int t)
     {
@@ -352,22 +355,26 @@ public sealed class GpuDecodeAdapter : IDisposable
             GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.Ln1, _qkvW[b], s.Qkv, t, _g, 3 * _g);
             GpuElementwiseOps.BiasAddF32(_context, s.Qkv, _qkvB[b], s.Qkv, t, 3 * _g);
 
+            // Fused prep (chunk AB-1): q/k/v gather + q/k RMSNorm + rope for ALL
+            // heads in one launch; head-major (nh, t, hd) outputs.
+            GpuAttentionPrepOps.QkvPrepF32(
+                _context, s.Qkv, _qnW[b], _knW[b], _cos[levelIdx], _sin[levelIdx],
+                s.QRotAll, s.KRotAll, s.VhAll, t, _g, _hd, _nh, NormEps);
+
             for (int head = 0; head < _nh; head++)
             {
                 int qOff = head * _hd;
-                GpuCopyOps.HeadGatherF32(_context, s.Qkv, s.Qh, t, 3 * _g, qOff, _hd);
-                GpuCopyOps.HeadGatherF32(_context, s.Qkv, s.Kh, t, 3 * _g, _g + qOff, _hd);
-                GpuCopyOps.HeadGatherF32(_context, s.Qkv, s.Vh, t, 3 * _g, 2 * _g + qOff, _hd);
+                long headByteOffset = (long)head * _hd * t * 4;
 
-                GpuTensorOps.RmsNormF32(_context, s.Qh, _qnW[b], s.Qn, t, _hd, NormEps);
-                GpuTensorOps.RmsNormF32(_context, s.Kh, _knW[b], s.Kn, t, _hd, NormEps);
-                GpuTensorOps.RopeApplyF32(_context, s.Qn, _cos[levelIdx], _sin[levelIdx], s.QRot, t, _hd);
-                GpuTensorOps.RopeApplyF32(_context, s.Kn, _cos[levelIdx], _sin[levelIdx], s.KRot, t, _hd);
+                // Per-head contiguous (t, hd) windows of the head-major outputs.
+                GpuBuffer qRot = s.QRotAll.ViewAtByteOffset(headByteOffset);
+                GpuBuffer kRot = s.KRotAll.ViewAtByteOffset(headByteOffset);
+                GpuBuffer vHead = s.VhAll.ViewAtByteOffset(headByteOffset);
 
-                GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.QRot, s.KRot, s.Scores, t, _hd, t);
+                GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, qRot, kRot, s.Scores, t, _hd, t);
                 GpuElementwiseOps.Affine2F32(_context, s.Scores, _mask[levelIdx], _attnScale, 1.0f, s.Scores, t * t);
                 GpuTensorOps.SoftmaxRowsF32(_context, s.Scores, s.Probs, t, t);
-                GpuKernels.SgemmF32NnTiled(_context, s.Probs, s.Vh, s.VOut, t, _hd, t);
+                GpuKernels.SgemmF32NnTiled(_context, s.Probs, vHead, s.VOut, t, _hd, t);
                 GpuCopyOps.HeadScatterF32(_context, s.VOut, s.AttnOut, t, _g, qOff, _hd);
             }
 
@@ -514,7 +521,7 @@ public sealed class GpuDecodeAdapter : IDisposable
         private readonly List<GpuBuffer> _all = [];
 
         public GpuBuffer ZPrefix, PrefixEmb, Q0, H, HLn, Ln1, Ln2, Qkv, AttnOut, MlpOut,
-                        Fc, GeluOut, Scores, Probs, Qh, Kh, Vh, Qn, Kn, QRot, KRot, VOut,
+                        Fc, GeluOut, Scores, Probs, QRotAll, KRotAll, VhAll, VOut,
                         HeadIn, Scaled, ProbsCode, Soft, Up, PhiConv, ZHat, Traj, X, LevelEmb, Ids;
         public GpuBuffer[] LogitsPerLevel = [];
         public GpuBuffer[] CodesPerLevel = [];
@@ -540,13 +547,12 @@ public sealed class GpuDecodeAdapter : IDisposable
             GeluOut = Alloc(tMax * m);
             Scores = Alloc(tMax * tMax);
             Probs = Alloc(tMax * tMax);
-            Qh = Alloc(tMax * hd);
-            Kh = Alloc(tMax * hd);
-            Vh = Alloc(tMax * hd);
-            Qn = Alloc(tMax * hd);
-            Kn = Alloc(tMax * hd);
-            QRot = Alloc(tMax * hd);
-            KRot = Alloc(tMax * hd);
+            // Head-major fused-prep outputs (chunk AB-1): (nh, t, hd) each —
+            // nh = g / hd (the checkpoint's constant relationship).
+            int nh = g / hd;
+            QRotAll = Alloc(nh * tMax * hd);
+            KRotAll = Alloc(nh * tMax * hd);
+            VhAll = Alloc(nh * tMax * hd);
             VOut = Alloc(tMax * hd);
             HeadIn = Alloc(l * g);
             LogitsPerLevel = new GpuBuffer[nLevels];
