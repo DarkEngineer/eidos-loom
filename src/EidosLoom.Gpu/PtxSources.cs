@@ -1858,4 +1858,126 @@ CONVTRANS_DONE:
     ret;
 }
 """;
+
+    /// <summary>
+    /// conv1d_strided_f32 — strided 1-D convolution WITHOUT padding, matching the
+    /// managed ConvOps.Conv1dStrided (the learned level-0 downsampler that maps the
+    /// 89-token level-0 context down to the single level-0 query with k = stride in
+    /// coarse-to-fine models) and extending the Conv1dSame parameter contract with
+    /// stride and outLength. x (length, inC) -> y (outLength, outC) with
+    /// outLength = (length - k) / stride + 1; w is torch nn.Conv1d layout
+    /// (outC, inC, k); a null bias pointer means "no bias". One thread per output
+    /// element (position p, channel o): acc = bias[o], then the oracle's
+    /// i-then-j accumulation — x[(p*stride + j)*inC + i] * w[(o*inC + i)*k + j]
+    /// over the input channels i and the kernel taps j — so only FMA contraction
+    /// can differ. Every index is in range by construction (no padding, no
+    /// overlap past the input), so no bounds-check branch is needed. Parameters:
+    /// pointers x, w, bias, y (u64), then length, inC, outC, k, stride, outLength
+    /// (u32); grid = ceil(outLength*outC / 256).
+    /// </summary>
+    public const string Conv1dStridedF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry conv1d_strided_f32(
+    .param .u64 paramX,
+    .param .u64 paramW,
+    .param .u64 paramBias,
+    .param .u64 paramY,
+    .param .u32 paramLength,
+    .param .u32 paramInC,
+    .param .u32 paramOutC,
+    .param .u32 paramK,
+    .param .u32 paramStride,
+    .param .u32 paramOutLength)
+{
+    .reg .pred %p<8>;
+    .reg .u32  %r<32>;
+    .reg .f32  %f<16>;
+    .reg .u64  %rd<24>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramW];
+    ld.param.u64 %rd3, [paramBias];
+    ld.param.u64 %rd4, [paramY];
+    ld.param.u32 %r1, [paramLength];
+    ld.param.u32 %r2, [paramInC];
+    ld.param.u32 %r3, [paramOutC];
+    ld.param.u32 %r4, [paramK];
+    ld.param.u32 %r5, [paramStride];
+    ld.param.u32 %r6, [paramOutLength];
+
+    // tid = ctaid.x * 256 + tid.x
+    mov.u32 %r7, %ctaid.x;
+    mov.u32 %r8, %tid.x;
+    shl.b32 %r9, %r7, 8;
+    add.u32 %r10, %r9, %r8;
+    // total = outLength * outC; if (tid >= total) return
+    mul.lo.u32 %r11, %r6, %r3;
+    setp.ge.u32 %p1, %r10, %r11;
+    @%p1 bra CONVSTRID_DONE;
+
+    // p = tid / outC; o = tid % outC
+    div.u32 %r12, %r10, %r3;
+    rem.u32 %r13, %r10, %r3;
+
+    // acc = (bias != null) ? bias[o] : 0.0f
+    mov.u64 %rd5, 0;
+    setp.eq.u64 %p2, %rd3, %rd5;
+    @%p2 bra CONVSTRID_NO_BIAS;
+    mul.wide.u32 %rd6, %r13, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    ld.global.f32 %f1, [%rd7];
+    mov.f32 %f2, %f1;
+    bra CONVSTRID_BIAS_DONE;
+CONVSTRID_NO_BIAS:
+    mov.f32 %f2, 0f00000000;
+CONVSTRID_BIAS_DONE:
+
+    // basePos = p * stride
+    mul.lo.u32 %r14, %r12, %r5;
+
+    // ---- i loop (input channels), the oracle's outer loop ----
+    mov.u32 %r15, 0;
+CONVSTRID_I_LOOP:
+    setp.ge.u32 %p3, %r15, %r2;
+    @%p3 bra CONVSTRID_I_DONE;
+    // ---- j loop (kernel taps), the oracle's inner loop ----
+    mov.u32 %r16, 0;
+CONVSTRID_J_LOOP:
+    setp.ge.u32 %p4, %r16, %r4;
+    @%p4 bra CONVSTRID_I_NEXT;
+    // xVal = x[(basePos + j) * inC + i]
+    add.u32 %r17, %r14, %r16;
+    mul.lo.u32 %r18, %r17, %r2;
+    add.u32 %r19, %r18, %r15;
+    mul.wide.u32 %rd8, %r19, 4;
+    add.u64 %rd9, %rd1, %rd8;
+    ld.global.f32 %f3, [%rd9];
+    // wVal = w[(o * inC + i) * k + j]
+    mul.lo.u32 %r20, %r13, %r2;
+    add.u32 %r21, %r20, %r15;
+    mul.lo.u32 %r22, %r21, %r4;
+    add.u32 %r23, %r22, %r16;
+    mul.wide.u32 %rd10, %r23, 4;
+    add.u64 %rd11, %rd2, %rd10;
+    ld.global.f32 %f4, [%rd11];
+    fma.rn.f32 %f2, %f3, %f4, %f2;
+    add.u32 %r16, %r16, 1;
+    bra CONVSTRID_J_LOOP;
+CONVSTRID_I_NEXT:
+    add.u32 %r15, %r15, 1;
+    bra CONVSTRID_I_LOOP;
+CONVSTRID_I_DONE:
+    // y[p * outC + o] = acc
+    mul.lo.u32 %r24, %r12, %r3;
+    add.u32 %r25, %r24, %r13;
+    mul.wide.u32 %rd12, %r25, 4;
+    add.u64 %rd13, %rd4, %rd12;
+    st.global.f32 [%rd13], %f2;
+CONVSTRID_DONE:
+    ret;
+}
+""";
 }
