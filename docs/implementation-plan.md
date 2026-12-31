@@ -18,9 +18,9 @@ token by token, **Next-Concept Modeling** implements a two-step *coarse-to-fine*
    **in parallel** all codes $r_k$ based on the cumulative reconstruction of previous levels
    $\hat{z}^{(k-1)}$.
 3. **Residual reconstruction and text decoder:** codes $r_k$ are mapped to vectors via codebooks
-   $\mathcal{V}_k$ and reconstruction operators $R_k$, updating the state $\hat{z}^{(k)} =
-   \hat{z}^{(k-1)} + R_k(e_k(r_k))$. After passing through all $K$ levels, the decoder turns
-   $\hat{z}^{(K)}$ into final text tokens.
+   $\mathcal{V}_k$ and reconstruction operators $R_k$, updating the state
+   $\hat{z}^{(k)} = \hat{z}^{(k-1)} + R_k(e_k(r_k))$. After passing through all $K$ levels, the
+   decoder turns $\hat{z}^{(K)}$ into final text tokens.
 
 In .NET this means building a **multi-level inference engine** (*level-by-level parallel generator +
 detokenizer*), where the C# layer handles orchestration, batching, buffer management and streaming
