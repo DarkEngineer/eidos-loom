@@ -168,3 +168,47 @@ reported; a 259 ms first-run-after-build outlier was discarded). Debug build;
 Release builds and async copies would improve further. The fp16/int8 weight
 paths (the chunk-Z ablation proved fp16 decision-lossless) would halve
 bandwidth — deferred until the fp32 tiled path is exhausted.
+
+## GPU device measurements — fused attention prep (chunk AB-1, 2027-01-01)
+
+After the tiled GEMM the ladder became **launch-bound**: the adaptprobe
+breakdown measured the effective per-launch host cost of the P/Invoke path at
+13.25 µs, and the ladder issues **10,693 kernel launches** per generation
+(1,957 GEMM + 8,736 small glue/attention kernels) — the per-head attention
+loop alone (12 launches/head × 8 heads × 96 layer instances) accounted for
+86% of all launches. Estimated host launch overhead: 142 ms = **69% of the
+206 ms wall**. The fp16 hypothesis (the chunk-Z mandate) was dropped before
+building: fp16 storage/compute does not reduce launch count or instruction
+count, so it cannot help an issue/launch-bound ladder — measure before
+optimizing, again.
+
+The lever is fusion. Chunk AB-1 collapses the per-head QKV prep — 3 gathers +
+2 RMSNorms + 2 ropes = 7 launches/head, 56/layer — into ONE PTX kernel
+(`qkv_prep_f32`: one thread per (row, head); mirrors the shipped rmsnorm_f32
+and rope_apply math exactly; head-major (nh, t, hd) outputs, so the per-head
+scores/pv GEMMs keep reading contiguous (t, hd) operands via non-owning
+`GpuBuffer` views). The per-layer attention sub-layer goes from 108 launches
+to 53; the ladder total drops to **5,413** (−49%).
+
+| Measurement (RTX 3060 Laptop, Debug, adaptprobe) | Before | After |
+|--------------------------------------------------|--------|-------|
+| Full 12-level ladder (median of 3 runs)          | 206 ms | 155 ms |
+| Kernel launches per generation                   | 10,693 | 5,413 |
+| Estimated host launch overhead                   | 142 ms | 53 ms |
+| QKV GEMM (unchanged path)                        | 0.142 ms | 0.136 ms |
+
+**Correctness.** Kernel-vs-managed oracle parity over 3 shapes (t = 92/130/180)
+× q/k/v (NormOps.RmsNorm + RopeOps.Apply composition, 1e-2 gate); adapter
+regression exact (codes, logits ≤ 1e-3, zhats ≤ 1e-2, reference grid) — 2/2
+device tests, grid YES on all 3 probe runs. JIT clean first try (driver
+621.47).
+
+**Caveats.** The 1.33× ladder win is smaller than the launch arithmetic
+suggests (predicted ~135 ms): the fused kernel does more work per thread
+(~2,600 instructions, low occupancy) and the 13-parameter launch costs more
+than the BiasAdd probe. The remaining 155 ms ≈ 53 ms host + ~100 ms GPU-side
+(tiled GEMMs ~55 ms + small-kernel tail). **Next lever (AB-2):** batch the
+per-head loop further — batched scores GEMM (8→1), batched mask+softmax
+(16→2), batched pv GEMM (8→1), fused scatter (8→1) → ~3,000 launches,
+predicted ~115–130 ms. Tensor cores and fp16 stay deferred: neither reduces
+launch count.

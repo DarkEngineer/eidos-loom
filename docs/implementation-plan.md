@@ -508,6 +508,29 @@ or native libraries).
   **QKV GEMM 1.844 -> 0.142 ms (13x, 0.11 -> 1.44 TFLOP/s)**. Suite 196/196 on
   the agent (the tiled fact no-ops there: no CUDA). Numbers and caveats in
   [`docs/benchmarks.md`](benchmarks.md).
+* **Phase 3q — fused attention prep on the CUDA decode path (chunk AB-1).**
+  Measure first: the adaptprobe breakdown showed the post-tiled ladder is
+  launch-bound — 13.25 µs effective host cost per launch x 10,693 launches
+  per generation = ~142 ms of host overhead = 69% of the 206 ms wall, with
+  the per-head attention loop (12 launches/head x 8 heads x 96 layer
+  instances) accounting for 86% of all launches. The fp16 hypothesis
+  (chunk-Z mandate) was dropped before building: fp16 cannot reduce launch
+  or instruction count. New PTX kernel `qkv_prep_f32` collapses the per-head
+  QKV prep (3 gathers + 2 RMSNorms + 2 ropes = 7 launches/head, 56/layer)
+  into ONE launch — one thread per (row, head), mirroring the shipped
+  rmsnorm_f32 and rope_apply math exactly, head-major (nh, t, hd) outputs.
+  New additive type `GpuAttentionPrepOps` + non-owning
+  `GpuBuffer.ViewAtByteOffset` views feed the per-head scores/pv GEMMs
+  contiguous (t, hd) operands (frozen surfaces untouched); one lazy handle
+  on `GpuComputeContext`. Adapter restructure: per-layer attention
+  108 -> 53 launches, ladder total 10,693 -> 5,413 (-49%). Device-verified
+  on the RTX 3060: kernel-vs-managed oracle parity over 3 shapes x q/k/v,
+  adapter regression exact (codes, logits, zhats, committed grid),
+  **ladder 206 -> 155 ms (median of 3; 5.4x cumulative from 836)**. Suite
+  197/197 on the agent (the prep fact no-ops there: no CUDA). Numbers and
+  caveats in [`docs/benchmarks.md`](benchmarks.md). Next: AB-2 (batched
+  scores/pv GEMMs + batched mask/softmax + fused scatter -> ~3,000 launches,
+  predicted ~115-130 ms).
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
