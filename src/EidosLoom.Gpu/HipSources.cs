@@ -508,4 +508,126 @@ extern "C" __global__ void matmul_transposed_b_f32(
     c[i * n + j] = acc;
 }
 """;
+
+    /// <summary>
+    /// bias_add_f32 — out[tid] = g[tid] + bias[tid % cols]: the Linear tail the
+    /// decode ladder needs beside the GEMMs (every DenseOps.Linear is a
+    /// transposed-B GEMM plus a per-column bias add). One thread per element;
+    /// out may alias g (in-place — the ladder does exactly that on the prefix
+    /// embedding, so no __restrict__ here). Mirrors PtxSources.BiasAddF32;
+    /// parameters: pointers g, bias, out, then rows, cols.
+    /// </summary>
+    public const string BiasAddF32 = """
+extern "C" __global__ void bias_add_f32(
+    const float* g, const float* bias, float* out,
+    int rows, int cols)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * cols;
+    if (tid >= total) { return; }
+    out[tid] = g[tid] + bias[tid % cols];
+}
+""";
+
+    /// <summary>
+    /// scale_f32 — out[i] = alpha * x[i]: the soft-embedding temperature scale
+    /// (logits / softTemperature with alpha = 1/T exact for T = 4). One thread
+    /// per element. Mirrors PtxSources.ScaleF32; parameters: pointers x, out,
+    /// then count, alpha.
+    /// </summary>
+    public const string ScaleF32 = """
+extern "C" __global__ void scale_f32(
+    const float* x, float* out,
+    int count, float alpha)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= count) { return; }
+    out[tid] = alpha * x[tid];
+}
+""";
+
+    /// <summary>
+    /// affine2_f32 — out = a * alpha + b * beta via fmaf(b, beta, 0) then
+    /// fmaf(a, alpha, that): ONE kernel for the decode ladder's three two-input
+    /// blends — the residual add (1,1), the Phi blend (0.5, 0.5) and the
+    /// attention-score scale+mask (0.125, 1). With the ladder's exact
+    /// power-of-two constants both multiplies are exact, so the chain rounds
+    /// exactly once per element — bitwise equal to the managed oracles and to
+    /// the CUDA PTX body. One thread per element; out may alias a or b. Mirrors
+    /// PtxSources.Affine2F32; parameters: pointers a, b, out, then count,
+    /// alpha, beta.
+    /// </summary>
+    public const string Affine2F32 = """
+extern "C" __global__ void affine2_f32(
+    const float* a, const float* b, float* out,
+    int count, float alpha, float beta)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= count) { return; }
+    const float t = fmaf(b[tid], beta, 0.0f);
+    out[tid] = fmaf(a[tid], alpha, t);
+}
+""";
+
+    /// <summary>
+    /// head_gather_f32 — dst[r, c] = src[r, colOff + c]: the per-head QKV
+    /// extraction out of the fused (rows, 3*G) Qkv buffer (one 64-wide column
+    /// slice per head). One thread per output element; grid =
+    /// ceil(rows*cols / 256). Mirrors PtxSources.HeadGatherF32; parameters:
+    /// pointers src, dst, then rows, srcRowStride, colOff, cols.
+    /// </summary>
+    public const string HeadGatherF32 = """
+extern "C" __global__ void head_gather_f32(
+    const float* src, float* dst,
+    int rows, int srcRowStride, int colOff, int cols)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * cols;
+    if (tid >= total) { return; }
+    const int r = tid / cols;
+    const int c = tid % cols;
+    dst[tid] = src[r * srcRowStride + colOff + c];
+}
+""";
+
+    /// <summary>
+    /// head_scatter_f32 — dst[r, colOff + c] = src[r, c]: the per-head context
+    /// write-back into the fused (rows, G) AttnOut buffer (inverse of
+    /// head_gather). One thread per output element; grid =
+    /// ceil(rows*cols / 256). Mirrors PtxSources.HeadScatterF32; parameters:
+    /// pointers src, dst, then rows, dstRowStride, colOff, cols.
+    /// </summary>
+    public const string HeadScatterF32 = """
+extern "C" __global__ void head_scatter_f32(
+    const float* src, float* dst,
+    int rows, int dstRowStride, int colOff, int cols)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * cols;
+    if (tid >= total) { return; }
+    const int r = tid / cols;
+    const int c = tid % cols;
+    dst[r * dstRowStride + colOff + c] = src[tid];
+}
+""";
+
+    /// <summary>
+    /// copy_block_f32 — dst[dstOff + i] = src[srcOff + i]: the flat block copy
+    /// the ladder needs where GpuBuffer has no slicing (sequence assembly from
+    /// prefix/level halves, head-row extraction out of the final LayerNorm
+    /// output, trajectory snapshots). Offsets are float counts. One thread per
+    /// element; grid = ceil(count / 256). Mirrors PtxSources.CopyBlockF32;
+    /// parameters: pointers src, dst, then srcOff, dstOff, count (the mixed
+    /// pointer/scalar ABI lands on the same packed layout as the CUDA storage).
+    /// </summary>
+    public const string CopyBlockF32 = """
+extern "C" __global__ void copy_block_f32(
+    const float* src, int srcOff,
+    float* dst, int dstOff, int count)
+{
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= count) { return; }
+    dst[dstOff + tid] = src[srcOff + tid];
+}
+""";
 }

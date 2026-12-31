@@ -27,6 +27,12 @@ public sealed class RocmComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _linearResampleFunction;
     private readonly Lazy<UIntPtr> _areaResampleFunction;
     private readonly Lazy<UIntPtr> _matMulTransposedBFunction;
+    private readonly Lazy<UIntPtr> _biasAddFunction;
+    private readonly Lazy<UIntPtr> _scaleFunction;
+    private readonly Lazy<UIntPtr> _affine2Function;
+    private readonly Lazy<UIntPtr> _headGatherFunction;
+    private readonly Lazy<UIntPtr> _headScatterFunction;
+    private readonly Lazy<UIntPtr> _copyBlockFunction;
     private readonly List<UIntPtr> _loadedModules = [];
     private readonly object _moduleLock = new();
     private bool _disposed;
@@ -85,6 +91,24 @@ public sealed class RocmComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _matMulTransposedBFunction = new Lazy<UIntPtr>(
             () => LoadKernel(HipSources.MatMulTransposedBF32, "matmul_transposed_b_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _biasAddFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.BiasAddF32, "bias_add_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _scaleFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.ScaleF32, "scale_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _affine2Function = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.Affine2F32, "affine2_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _headGatherFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.HeadGatherF32, "head_gather_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _headScatterFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.HeadScatterF32, "head_scatter_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _copyBlockFunction = new Lazy<UIntPtr>(
+            () => LoadKernel(HipSources.CopyBlockF32, "copy_block_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -207,6 +231,18 @@ public sealed class RocmComputeContext : IDisposable
     internal UIntPtr AreaResampleFunction => _areaResampleFunction.Value;
 
     internal UIntPtr MatMulTransposedBFunction => _matMulTransposedBFunction.Value;
+
+    internal UIntPtr BiasAddFunction => _biasAddFunction.Value;
+
+    internal UIntPtr ScaleFunction => _scaleFunction.Value;
+
+    internal UIntPtr Affine2Function => _affine2Function.Value;
+
+    internal UIntPtr HeadGatherFunction => _headGatherFunction.Value;
+
+    internal UIntPtr HeadScatterFunction => _headScatterFunction.Value;
+
+    internal UIntPtr CopyBlockFunction => _copyBlockFunction.Value;
 
     /// <summary>
     /// Compiles HIP source text through hiprtc and resolves <paramref name="kernelName"/> to a
