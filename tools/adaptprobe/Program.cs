@@ -3,17 +3,18 @@ using EidosLoom.Backends.Gpu;
 using EidosLoom.Gpu;
 using EidosLoom.Model;
 
-// Chunk AA pre-flight probe (throwaway dev tool, not part of the solution).
-// Times the CUDA decode adapter's full 12-level ladder on the real device.
-// Resolves the xUnit "[1 s]" timing question: a ~74 GFLOP ladder cannot fit in
-// 1 s on an RTX 3060 (fp32 peak ~11 TFLOP/s, naive kernels far below), so
-// either the gated fact no-ops or the FLOP model is wrong. This prints the
-// wall time directly — no test framework, no fixture in the loop.
+// Chunk AA/AB adapter probe — wall-clock measurement harness for the CUDA decode
+// adapter (tools/adaptprobe, dev tooling — not part of the solution). Times the
+// full 12-level ladder on the real device, prints deterministic fingerprints +
+// the decoded grid, and (since chunk AB-1) measures the per-launch HOST cost of
+// the P/Invoke launch path and multiplies it by the exact ladder launch count to
+// answer whether the ladder is launch-bound (the chunk-AA lesson: measure before
+// optimizing — fp16 storage cannot help an issue/launch-bound kernel).
 internal static class AdaptProbe
 {
     private static int Main()
     {
-        Console.WriteLine("=== EidosLoom adapter probe (chunk AA pre-flight) ===");
+        Console.WriteLine("=== EidosLoom adapter probe (chunk AA/AB) ===");
 
         string modelsDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -110,6 +111,60 @@ internal static class AdaptProbe
                 Console.WriteLine($"QKV GEMM (m={m} k={k} n={n}, {iters} iters): {perCallMs:F3} ms/call " +
                                   $"=> {flop / (perCallMs / 1000.0) / 1e12:F2} TFLOP/s effective " +
                                   $"(RTX 3060 Laptop fp32 peak ~11-13)");
+            }
+
+            // ---- breakdown: is the ladder launch-bound? ----
+            // ~10.7k kernel launches per ladder; if the per-launch HOST cost is
+            // ~10-19 us, launch overhead alone explains most of the 206 ms wall
+            // and the next lever is fusion/batching (fewer launches), not faster
+            // individual kernels. Measures the effective per-launch cost of our
+            // P/Invoke launch path with a trivial kernel (GPU work ~1-2 us, so
+            // the loop is host-bound) and multiplies by the exact ladder count.
+            {
+                using GpuBuffer x1 = GpuBuffer.Allocate(context, 512);
+                using GpuBuffer x2 = GpuBuffer.Allocate(context, 512);
+                using GpuBuffer x3 = GpuBuffer.Allocate(context, 512);
+                float[] host = new float[512];
+                x1.UploadFrom(host);
+                x2.UploadFrom(host);
+                GpuElementwiseOps.BiasAddF32(context, x1, x2, x3, 1, 512); // warm JIT
+                context.Synchronize();
+
+                const int nLaunches = 2000;
+                Stopwatch launchSw = Stopwatch.StartNew();
+                for (int i = 0; i < nLaunches; i++)
+                {
+                    GpuElementwiseOps.BiasAddF32(context, x1, x2, x3, 1, 512);
+                }
+
+                launchSw.Stop();
+                context.Synchronize();
+                double perLaunchUs = launchSw.Elapsed.TotalMilliseconds * 1000.0 / nLaunches;
+
+                // Exact launch count for this checkpoint's ladder (mirrors
+                // GpuDecodeAdapter): p=91 prefix, 12 levels, 8 layers, 8 heads.
+                int[] levels = [1, 2, 4, 6, 9, 13, 18, 26, 37, 50, 67, 89];
+                int p = 91, nl = 8, nh = 8;
+                int gemms = 0, other = 0;
+                gemms += 1; other += 2;                          // prefix: embedding + gemm/bias
+                gemms += 1; other += 2;                          // level-0 query gemm + bias/wle
+                other += 2;                                      // AssembleH (2 copies)
+                gemms += nl * 20; other += nl * 34;              // RunBlocks: 20 gemm + 34 small per layer (chunk AB-1)
+                other += 1 + 5;                                  // final LN + head (copy/bias/argmax/scale/softmax)
+                gemms += 2;                                      // head gemm + soft-codebook gemm
+                for (int li = 0; li < levels.Length - 1; li++)
+                {
+                    other += 1 + 2 + 2 + 1 + 2 + 2 + 1 + 5;      // resample/phi/zhat/area/emb/assemble/LN/head
+                    gemms += 1 + 2;                              // level-emb gemm + head gemms
+                    gemms += nl * 20; other += nl * 34;          // RunBlocks (chunk AB-1)
+                }
+
+                other += 4;                                      // final Phi + affine + copy
+                int totalLaunches = gemms + other;
+                double hostMs = totalLaunches * perLaunchUs / 1000.0;
+                Console.WriteLine($"host launch cost (BiasAdd 1x512 async x{nLaunches}): {perLaunchUs:F2} us/launch");
+                Console.WriteLine($"ladder launches: {totalLaunches} ({gemms} GEMM + {other} small)");
+                Console.WriteLine($"=> estimated host launch overhead: {hostMs:F0} ms (ladder wall was ~206 ms)");
             }
         }
 
