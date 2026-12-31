@@ -1730,4 +1730,132 @@ MATMUL_DONE:
     ret;
 }
 """;
+
+    /// <summary>
+    /// conv_transpose1d_strided_f32 — strided transposed 1-D convolution WITHOUT padding,
+    /// matching the managed ConvOps.ConvTranspose1dStrided (the learned level-0 upsampler
+    /// that maps the single level-0 query — length 1 — up to the full context with k =
+    /// stride) and the HIP conv_transpose1d_strided_f32 (chunk R). x (inLength, inC) ->
+    /// y (outLength, outC) with outLength = (inLength-1)*stride + k; w is torch
+    /// nn.ConvTranspose1d layout (inC, outC, k); a null bias pointer means "no bias".
+    /// One thread per output element (position p, channel o) GATHERS every (input
+    /// position i, tap j) with i*stride + j == p — tap j = p - i*stride, skipped when
+    /// outside [0, k) via the wrapping-u32 unsigned check — and accumulates x[i*inC+c] *
+    /// w[(c*outC+o)*k + j] over the input channels in the SAME i-then-c order as the CPU
+    /// oracle, so only FMA contraction can differ. Parameters: pointers x, w, bias, y
+    /// (u64), then inLength, inC, stride, outC, k, outLength (u32); grid =
+    /// ceil(outLength*outC / 256).
+    /// </summary>
+    public const string ConvTranspose1dStridedF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry conv_transpose1d_strided_f32(
+    .param .u64 paramX,
+    .param .u64 paramW,
+    .param .u64 paramBias,
+    .param .u64 paramY,
+    .param .u32 paramInLength,
+    .param .u32 paramInC,
+    .param .u32 paramStride,
+    .param .u32 paramOutC,
+    .param .u32 paramK,
+    .param .u32 paramOutLength)
+{
+    .reg .pred %p<8>;
+    .reg .u32  %r<32>;
+    .reg .f32  %f<16>;
+    .reg .u64  %rd<24>;
+
+    ld.param.u64 %rd1, [paramX];
+    ld.param.u64 %rd2, [paramW];
+    ld.param.u64 %rd3, [paramBias];
+    ld.param.u64 %rd4, [paramY];
+    ld.param.u32 %r1, [paramInLength];
+    ld.param.u32 %r2, [paramInC];
+    ld.param.u32 %r3, [paramStride];
+    ld.param.u32 %r4, [paramOutC];
+    ld.param.u32 %r5, [paramK];
+    ld.param.u32 %r6, [paramOutLength];
+
+    // tid = ctaid.x * 256 + tid.x
+    mov.u32 %r7, %ctaid.x;
+    mov.u32 %r8, %tid.x;
+    shl.b32 %r9, %r7, 8;
+    add.u32 %r10, %r9, %r8;
+    // total = outLength * outC; if (tid >= total) return
+    mul.lo.u32 %r11, %r6, %r4;
+    setp.ge.u32 %p1, %r10, %r11;
+    @%p1 bra CONVTRANS_DONE;
+
+    // p = tid / outC; o = tid % outC
+    div.u32 %r12, %r10, %r4;
+    rem.u32 %r13, %r10, %r4;
+
+    // acc = (bias != null) ? bias[o] : 0.0f
+    mov.u64 %rd5, 0;
+    setp.eq.u64 %p2, %rd3, %rd5;
+    @%p2 bra CONVTRANS_NO_BIAS;
+    mul.wide.u32 %rd6, %r13, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    ld.global.f32 %f1, [%rd7];
+    mov.f32 %f2, %f1;
+    bra CONVTRANS_BIAS_DONE;
+CONVTRANS_NO_BIAS:
+    mov.f32 %f2, 0f00000000;
+CONVTRANS_BIAS_DONE:
+
+    // ---- i loop (input positions) ----
+    mov.u32 %r14, 0;
+CONVTRANS_I_LOOP:
+    setp.ge.u32 %p3, %r14, %r1;
+    @%p3 bra CONVTRANS_I_DONE;
+    // j = p - i*stride; wrapping u32 — a negative j becomes a huge unsigned
+    // value that fails the (unsigned)j < k check below, exactly mirroring
+    // the HIP `j < 0 || j >= k` skip
+    mul.lo.u32 %r15, %r14, %r3;
+    sub.u32 %r16, %r12, %r15;
+    setp.lt.u32 %p4, %r16, %r5;
+    @%p4 bra CONVTRANS_C_LOOP;
+    bra CONVTRANS_I_NEXT;
+
+    // ---- c loop (input channels), the oracle's i-then-c accumulation order ----
+CONVTRANS_C_LOOP:
+    mov.u32 %r17, 0;
+CONVTRANS_C_INNER:
+    setp.ge.u32 %p5, %r17, %r2;
+    @%p5 bra CONVTRANS_I_NEXT;
+    // xVal = x[i*inC + c]
+    mul.lo.u32 %r18, %r14, %r2;
+    add.u32 %r19, %r18, %r17;
+    mul.wide.u32 %rd8, %r19, 4;
+    add.u64 %rd9, %rd1, %rd8;
+    ld.global.f32 %f3, [%rd9];
+    // wVal = w[(c*outC + o)*k + j]
+    mul.lo.u32 %r20, %r17, %r4;
+    add.u32 %r21, %r20, %r13;
+    mul.lo.u32 %r22, %r21, %r5;
+    add.u32 %r23, %r22, %r16;
+    mul.wide.u32 %rd10, %r23, 4;
+    add.u64 %rd11, %rd2, %rd10;
+    ld.global.f32 %f4, [%rd11];
+    fma.rn.f32 %f2, %f3, %f4, %f2;
+    add.u32 %r17, %r17, 1;
+    bra CONVTRANS_C_INNER;
+
+CONVTRANS_I_NEXT:
+    add.u32 %r14, %r14, 1;
+    bra CONVTRANS_I_LOOP;
+CONVTRANS_I_DONE:
+    // y[p*outC + o] = acc
+    mul.lo.u32 %r24, %r12, %r4;
+    add.u32 %r25, %r24, %r13;
+    mul.wide.u32 %rd12, %r25, 4;
+    add.u64 %rd13, %rd4, %rd12;
+    st.global.f32 [%rd13], %f2;
+CONVTRANS_DONE:
+    ret;
+}
+""";
 }

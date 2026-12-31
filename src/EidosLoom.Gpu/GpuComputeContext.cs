@@ -28,6 +28,7 @@ public sealed class GpuComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _linearResampleFunction;
     private readonly Lazy<UIntPtr> _areaResampleFunction;
     private readonly Lazy<UIntPtr> _matMulTransposedBFunction;
+    private readonly Lazy<UIntPtr> _convTransposeStridedFunction;
     private bool _disposed;
 
     /// <summary>Vendor of the runtime backing this context.</summary>
@@ -88,6 +89,9 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _matMulTransposedBFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.MatMulTransposedBF32, "matmul_transposed_b_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _convTransposeStridedFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.ConvTranspose1dStridedF32, "conv_transpose1d_strided_f32"),
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
@@ -200,6 +204,8 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr AreaResampleFunction => _areaResampleFunction.Value;
 
     internal UIntPtr MatMulTransposedBFunction => _matMulTransposedBFunction.Value;
+
+    internal UIntPtr ConvTransposeStridedFunction => _convTransposeStridedFunction.Value;
 
     private UIntPtr LoadFunction(string ptx, string functionName)
     {
