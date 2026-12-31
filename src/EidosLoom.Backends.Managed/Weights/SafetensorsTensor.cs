@@ -19,6 +19,14 @@ public sealed class SafetensorsTensor
         _ints = ints;
     }
 
+    /// <summary>
+    /// Builds an F32 tensor from caller-supplied data — the quantization
+    /// ablation path synthesizes modified tensors through this (the reader's
+    /// constructor stays internal).
+    /// </summary>
+    public static SafetensorsTensor FromFloats(int[] shape, float[] data)
+        => new("F32", shape, data, null);
+
     /// <summary>Tensor dtype code as stored in the header ("F32", "I64", ...).</summary>
     public string Dtype { get; }
 

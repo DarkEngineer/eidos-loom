@@ -50,6 +50,16 @@ public sealed class NcmWeights
         return new NcmWeights(tokenizer, generator);
     }
 
+    /// <summary>
+    /// Builds a view over caller-supplied tensors with the same validation as
+    /// <see cref="Load"/> — the quantization ablation swaps in reduced-precision
+    /// copies through this.
+    /// </summary>
+    public static NcmWeights FromTensors(
+        IReadOnlyDictionary<string, SafetensorsTensor> tokenizer,
+        IReadOnlyDictionary<string, SafetensorsTensor> generator)
+        => new(tokenizer, generator);
+
     private NcmWeights(
         IReadOnlyDictionary<string, SafetensorsTensor> tokenizer,
         IReadOnlyDictionary<string, SafetensorsTensor> generator)
