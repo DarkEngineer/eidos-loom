@@ -452,10 +452,12 @@ or native libraries).
     was correct from the start; `AssertNear` now treats matching ±inf as equal.
     The decode-adapter fact gates on the local checkpoint (codes exact, logits
     <= 1e-3, zhats <= 1e-2, reference grid decoded through the managed VQ-VAE
-    from the GPU run's own final latent): no machine currently pairs a CUDA
-    runtime with the ~162 MB sudoku/easy checkpoint, so that is the one gate
-    still awaiting the weights on a CUDA machine — the adapter's device gate
-    opens the moment the checkpoint lands in the model directory.
+    from the GPU run's own final latent). The checkpoint (~162 MB, generator +
+    tokenizer safetensors) was then transferred to the CUDA box over the LAN
+    (SHA-1 verified on both sides) and the FULL ladder verified live: the
+    adapter fact passed in 1 s on the RTX 3060 against the managed reference —
+    codes exact, logits and zhats inside their gates, reference grid out of the
+    GPU run's own final latent. The G3 backend is device-complete.
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
