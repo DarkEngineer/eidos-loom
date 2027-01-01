@@ -148,6 +148,82 @@ public class GpuCudaGemmTiledTests
         }
     }
 
+    [Fact]
+    public void MatMulTransposedBF32TiledDb_MatchesManagedKernel_WhenAvailable()
+    {
+        // Chunk AC-1: the double-buffered variant (two shared-tile pairs, K
+        // step 16, ONE barrier per K tile — the loads of tile kt+16 overlap
+        // the compute of tile kt) must match the managed oracle AND be
+        // bitwise identical to the single-buffered kernel: both accumulate one
+        // FMA per k in ascending order over the same shared values, so the
+        // fp32 results cannot diverge — any diff is a kernel defect, not
+        // rounding. Shapes: the ladder's GEMM shapes plus non-tile-aligned
+        // boundaries and a K tail (80 = 5 full K tiles of 16; the k=100 case
+        // below covers a partial last tile).
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            (int m, int k, int n)[] cases =
+            {
+                (130, 512, 1536),  // QKV projection, mid ladder
+                (92, 512, 1536),   // QKV projection, level 0
+                (180, 2048, 512),  // MLP down-projection, largest level (deep K)
+                (130, 512, 2048),  // MLP up-projection
+                (130, 80, 512),    // K tail mid-stream (80 = 5 K tiles of 16)
+                (130, 512, 512),   // attention output projection
+                (65, 100, 33),     // every dimension non-tile-aligned
+                (37, 64, 37),      // attention-score-like square-ish
+            };
+
+            foreach ((int m, int k, int n) in cases)
+            {
+                float[] a = DeterministicMatrix(m * k, seed: (uint)(7 + m * 13 + k));
+                float[] b = DeterministicMatrix(n * k, seed: (uint)(101 + n * 29 + k));
+                float[] expected = new float[m * n];
+                DenseOps.MatMulTransposedB(a, m, k, b, n, expected);
+
+                using GpuBuffer da = GpuBuffer.Allocate(context, m * k);
+                using GpuBuffer db = GpuBuffer.Allocate(context, n * k);
+                using GpuBuffer dcSingle = GpuBuffer.Allocate(context, m * n);
+                using GpuBuffer dcDb = GpuBuffer.Allocate(context, m * n);
+                da.UploadFrom(a);
+                db.UploadFrom(b);
+
+                GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, da, db, dcSingle, m, k, n);
+                GpuGemmTiledOps.MatMulTransposedBF32TiledDb(context, da, db, dcDb, m, k, n);
+                context.Synchronize();
+
+                float[] single = new float[m * n];
+                float[] dbActual = new float[m * n];
+                dcSingle.DownloadTo(single);
+                dcDb.DownloadTo(dbActual);
+
+                Assert.True(
+                    dbActual.Any(x => x != 0f),
+                    $"double-buffered kernel produced an all-zero output at m={m} k={k} n={n} — it did not run");
+                Assert.True(
+                    dbActual.SequenceEqual(single),
+                    $"double-buffered kernel differs from the single-buffered kernel at m={m} k={k} n={n} — same FMA order, must be bitwise identical");
+
+                double maxDiff = 0;
+                for (int i = 0; i < dbActual.Length; i++)
+                {
+                    maxDiff = Math.Max(maxDiff, Math.Abs(dbActual[i] - expected[i]));
+                }
+
+                Assert.True(
+                    maxDiff < 1.0e-2,
+                    $"double-buffered matmul m={m} k={k} n={n}: max abs diff {maxDiff:E2} exceeds 1e-2");
+            }
+        }
+    }
+
     private static float[] DeterministicMatrix(int count, uint seed)
     {
         // Mirrors GpuCudaGemmTests: a bounded, reproducible LCG filler so the oracle
