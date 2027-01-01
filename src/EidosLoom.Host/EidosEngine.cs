@@ -164,7 +164,10 @@ public sealed class EidosEngine : IDisposable
     /// <summary>
     /// RunAsync overload for a registered run: the handle's token cancels the
     /// run (mid-flight on the managed path) and its id is the CancelRunAsync
-    /// target. The run unregisters when it completes or is cancelled.
+    /// target. The run unregisters when it completes or is cancelled. One use
+    /// per handle: passing the same handle to a second RunAsync leaves that
+    /// run unregistered (CancelRunAsync cannot reach it) — dispose the handle
+    /// and BeginRun again for a new run (review M3).
     /// </summary>
     /// <exception cref="InvalidOperationException">The modelId is not registered.</exception>
     /// <exception cref="ObjectDisposedException">The engine was disposed.</exception>
@@ -203,7 +206,8 @@ public sealed class EidosEngine : IDisposable
     /// the managed path; at the boundary on the GPU path). Returns false when
     /// the id is unknown or its run already finished. The run surfaces
     /// OperationCanceledException; the registry entry goes away when the run
-    /// unwinds (or immediately, if the handle is disposed).
+    /// unwinds (or immediately, if the handle is disposed). A registered but
+    /// never-run handle unregisters only through its own disposal.
     /// </summary>
     public Task<bool> CancelRunAsync(string runId)
     {
@@ -239,13 +243,22 @@ public sealed class EidosEngine : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(request);
 
-        ModelRun run = GetOrCreateRun(modelId);
-
         bool acquired = false;
         try
         {
+            // Model resolution lives inside the try so a pre-generation failure
+            // (unknown model id, disposed-engine race) still unregisters a named
+            // run — the registry never leaks (review I1).
+            ModelRun run = GetOrCreateRun(modelId);
+
             await _gate.WaitAsync(cancellationToken);
             acquired = true;
+
+            // A run that was queued when the engine got disposed acquires its
+            // permit afterwards; re-check so it never touches run-stack
+            // resources (review I3). Handle runs are already protected by the
+            // token cancellation Dispose issues.
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
             if (run.Engine is not null)
             {
@@ -307,7 +320,15 @@ public sealed class EidosEngine : IDisposable
         }
 
         Recorder.Record(stats);
-        Meter.Record(stats, modelId);
+        try
+        {
+            Meter.Record(stats, modelId);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Engine disposed mid-run: the meter is gone; recording is
+            // best-effort and must not mask the run's result (review M2).
+        }
     }
 
     /// <summary>
@@ -338,16 +359,29 @@ public sealed class EidosEngine : IDisposable
     /// <summary>
     /// Removes and disposes a run's CTS — used by handle disposal. Ownership is
     /// decided by TryRemove: whichever of {run completion, handle disposal}
-    /// removes the entry first disposes the CTS, so it is disposed exactly once.
+    /// removes the entry first disposes the CTS, so it is disposed exactly
+    /// once. On an id-reuse mismatch the newer registration is put back
+    /// untouched (review I2).
     /// </summary>
     internal void RemoveRun(string id, CancellationTokenSource cts)
     {
-        if (_activeRuns.TryRemove(id, out CancellationTokenSource? removed)
-            && ReferenceEquals(removed, cts))
+        if (!_activeRuns.TryRemove(id, out CancellationTokenSource? removed))
+        {
+            return;
+        }
+
+        if (ReferenceEquals(removed, cts))
         {
             TryCancel(removed);
             removed.Dispose();
+            return;
         }
+
+        // The id was reused between registration and this disposal: the removed
+        // entry belongs to a NEWER registration — put it back so the live run
+        // stays cancellable (review I2). This handle's own CTS was already
+        // disposed by its run's completion (or by an earlier disposal).
+        _activeRuns.TryAdd(id, removed);
     }
 
     /// <summary>Cancels without throwing when the source was already disposed (run finished mid-race).</summary>
@@ -394,6 +428,9 @@ public sealed class EidosEngine : IDisposable
         {
             await _gate.WaitAsync(cancellationToken);
             acquired = true;
+
+            // Post-wait disposal re-check (review I3) — see RunCoreAsync.
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
             if (run.Engine is not null)
             {
@@ -521,9 +558,11 @@ public sealed class EidosEngine : IDisposable
         NcmGenerationResult generated = run.CudaAdapter is not null
             ? run.CudaAdapter.Generate(prefix)
             : run.RocmAdapter!.Generate(prefix);
-        stopwatch.Stop();
 
+        // Stop after the final decode so the reported wall time covers the
+        // whole run (review M1) — SynthesizeStats labels it as such.
         int[] tokenIds = DecodeFinalLatent(run, generated);
+        stopwatch.Stop();
         return new GpuRun(SudokuText.Decode(tokenIds), tokenIds, generated.FlatCodes, stopwatch.Elapsed);
     }
 

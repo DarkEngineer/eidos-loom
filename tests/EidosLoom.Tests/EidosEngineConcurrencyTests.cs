@@ -90,7 +90,10 @@ public sealed class EidosEngineConcurrencyTests
 
         Assert.True(await engine.CancelRunAsync("doomed"));
 
-        await Assert.ThrowsAsync<OperationCanceledException>(() => doomedTask);
+        // Both interleavings surface cancellation: queued → the semaphore's
+        // cancellation (TaskCanceledException, an OCE subclass); mid-generation
+        // → a plain OCE from the per-level token check. ThrowsAny covers both.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => doomedTask);
 
         EidosGenerationResult result = await survivorTask;
         Assert.Equal(_f.ReferenceCodesFlat!, result.Codes);
@@ -173,7 +176,10 @@ public sealed class EidosEngineConcurrencyTests
         Task<EidosGenerationResult> run =
             Task.Run(() => engine.RunAsync(model.Id, NewRequest(), handle));
 
-        // Let the run get mid-generation (50 ms into a ~300 ms run).
+        // Let the run get mid-generation (50 ms into a ~300 ms run). The fact
+        // assumes the run outlasts the 50 ms window (review M4): a host >6x
+        // faster would complete the run first — the ActiveRuns assertion below
+        // then fails LOUDLY (not silently), so the assumption stays visible.
         await Task.Delay(50);
         Assert.Equal(1, engine.ActiveRuns);
         Assert.False(handle.Token.IsCancellationRequested);
@@ -211,6 +217,29 @@ public sealed class EidosEngineConcurrencyTests
 
         // Every completed run unregistered itself — the registry is empty.
         Assert.Equal(0, engine.ActiveRuns);
+    }
+
+    [Fact]
+    public async Task Registry_UnknownModelRun_UnregistersHandle()
+    {
+        // Device-free: an empty registry makes every model id unknown, and the
+        // unknown-id failure happens before any checkpoint is touched. A run
+        // that fails pre-generation must still unregister its handle (review I1).
+        using EidosEngine engine = EidosEngine.Create(new EidosEngineOptions
+        {
+            Backend = BackendKind.Managed,
+            ModelsDirectory = ResolveScanRoot(), // null is fine — empty registry.
+        });
+
+        using EidosRunHandle handle = engine.BeginRun("orphan");
+        GenerationRequest request = new() { TargetLength = 89, PromptTokenIds = [] };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => engine.RunAsync("no-such-model", request, handle));
+
+        // The failed run unregistered itself — no leak, and the id is free again.
+        Assert.Equal(0, engine.ActiveRuns);
+        Assert.False(await engine.CancelRunAsync("orphan"));
     }
 
     /// <summary>
