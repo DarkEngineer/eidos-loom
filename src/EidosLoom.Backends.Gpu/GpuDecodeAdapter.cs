@@ -366,7 +366,7 @@ public sealed class GpuDecodeAdapter : IDisposable
         {
             // ---- attention sub-layer: LN -> attention -> residual ----
             GpuTensorOps.LayerNormF32(_context, s.H, _ln1w[b], _ln1b[b], s.Ln1, t, _g, NormEps);
-            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.Ln1, _qkvW[b], s.Qkv, t, _g, 3 * _g);
+            GpuGemmTiledOps.MatMulTransposedBF32TiledW4(_context, s.Ln1, _qkvW[b], s.Qkv, t, _g, 3 * _g);
             GpuElementwiseOps.BiasAddF32(_context, s.Qkv, _qkvB[b], s.Qkv, t, 3 * _g);
 
             // Fused prep (chunk AB-1): q/k/v gather + q/k RMSNorm + rope for ALL
@@ -387,16 +387,16 @@ public sealed class GpuDecodeAdapter : IDisposable
             GpuKernels.SgemmF32NnBatched(_context, s.ProbsAll, s.VhAll, s.VOutAll, t, _hd, t, _nh);
             GpuAttentionPrepOps.HeadScatterAllF32(_context, s.VOutAll, s.AttnOut, t, _g, _hd, _nh);
 
-            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.AttnOut, _cpW[b], s.MlpOut, t, _g, _g);
+            GpuGemmTiledOps.MatMulTransposedBF32TiledW4(_context, s.AttnOut, _cpW[b], s.MlpOut, t, _g, _g);
             GpuElementwiseOps.BiasAddF32(_context, s.MlpOut, _cpB[b], s.MlpOut, t, _g);
             GpuElementwiseOps.Affine2F32(_context, s.H, s.MlpOut, 1.0f, 1.0f, s.H, t * _g);
 
             // ---- MLP sub-layer: LN -> fc -> exact GELU -> proj -> residual ----
             GpuTensorOps.LayerNormF32(_context, s.H, _ln2w[b], _ln2b[b], s.Ln2, t, _g, NormEps);
-            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.Ln2, _fcW[b], s.Fc, t, _g, _m);
+            GpuGemmTiledOps.MatMulTransposedBF32TiledW4(_context, s.Ln2, _fcW[b], s.Fc, t, _g, _m);
             GpuElementwiseOps.BiasAddF32(_context, s.Fc, _fcB[b], s.Fc, t, _m);
             GpuTensorOps.GeluF32(_context, s.Fc, s.GeluOut, t * _m);
-            GpuGemmTiledOps.MatMulTransposedBF32Tiled(_context, s.GeluOut, _mpW[b], s.MlpOut, t, _m, _g);
+            GpuGemmTiledOps.MatMulTransposedBF32TiledW4(_context, s.GeluOut, _mpW[b], s.MlpOut, t, _m, _g);
             GpuElementwiseOps.BiasAddF32(_context, s.MlpOut, _mpB[b], s.MlpOut, t, _g);
             GpuElementwiseOps.Affine2F32(_context, s.H, s.MlpOut, 1.0f, 1.0f, s.H, t * _g);
         }
