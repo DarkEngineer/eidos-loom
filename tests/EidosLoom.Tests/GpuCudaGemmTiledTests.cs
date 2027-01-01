@@ -224,6 +224,82 @@ public class GpuCudaGemmTiledTests
         }
     }
 
+    [Fact]
+    public void MatMulTransposedBF32TiledW4_MatchesManagedKernel_WhenAvailable()
+    {
+        // Chunk AC-2: the wider-register-tile variant (32x32 block tile, 64
+        // threads, 4x4 register sub-tiles per thread, K step 16) must match
+        // the managed oracle AND be bitwise identical to the single-buffered
+        // kernel: every output element still accumulates exactly one FMA per
+        // k in ascending order over the same shared values (tileA padded to
+        // stride 17 only changes WHERE the values live, not the math), so
+        // any diff is a kernel defect, not rounding. Same shape set as the
+        // AC-1 test: ladder GEMM shapes + non-tile-aligned boundaries + K
+        // tails.
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            (int m, int k, int n)[] cases =
+            {
+                (130, 512, 1536),  // QKV projection, mid ladder
+                (92, 512, 1536),   // QKV projection, level 0
+                (180, 2048, 512),  // MLP down-projection, largest level (deep K)
+                (130, 512, 2048),  // MLP up-projection
+                (130, 80, 512),    // K tail mid-stream (80 = 5 K tiles of 16)
+                (130, 512, 512),   // attention output projection
+                (65, 100, 33),     // every dimension non-tile-aligned
+                (37, 64, 37),      // attention-score-like square-ish
+            };
+
+            foreach ((int m, int k, int n) in cases)
+            {
+                float[] a = DeterministicMatrix(m * k, seed: (uint)(7 + m * 13 + k));
+                float[] b = DeterministicMatrix(n * k, seed: (uint)(101 + n * 29 + k));
+                float[] expected = new float[m * n];
+                DenseOps.MatMulTransposedB(a, m, k, b, n, expected);
+
+                using GpuBuffer da = GpuBuffer.Allocate(context, m * k);
+                using GpuBuffer db = GpuBuffer.Allocate(context, n * k);
+                using GpuBuffer dcSingle = GpuBuffer.Allocate(context, m * n);
+                using GpuBuffer dcW4 = GpuBuffer.Allocate(context, m * n);
+                da.UploadFrom(a);
+                db.UploadFrom(b);
+
+                GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, da, db, dcSingle, m, k, n);
+                GpuGemmTiledOps.MatMulTransposedBF32TiledW4(context, da, db, dcW4, m, k, n);
+                context.Synchronize();
+
+                float[] single = new float[m * n];
+                float[] w4Actual = new float[m * n];
+                dcSingle.DownloadTo(single);
+                dcW4.DownloadTo(w4Actual);
+
+                Assert.True(
+                    w4Actual.Any(x => x != 0f),
+                    $"wider-tile kernel produced an all-zero output at m={m} k={k} n={n} — it did not run");
+                Assert.True(
+                    w4Actual.SequenceEqual(single),
+                    $"wider-tile kernel differs from the single-buffered kernel at m={m} k={k} n={n} — same FMA order, must be bitwise identical");
+
+                double maxDiff = 0;
+                for (int i = 0; i < w4Actual.Length; i++)
+                {
+                    maxDiff = Math.Max(maxDiff, Math.Abs(w4Actual[i] - expected[i]));
+                }
+
+                Assert.True(
+                    maxDiff < 1.0e-2,
+                    $"wider-tile matmul m={m} k={k} n={n}: max abs diff {maxDiff:E2} exceeds 1e-2");
+            }
+        }
+    }
+
     private static float[] DeterministicMatrix(int count, uint seed)
     {
         // Mirrors GpuCudaGemmTests: a bounded, reproducible LCG filler so the oracle
