@@ -3,7 +3,7 @@ using EidosLoom.Backends.Gpu;
 using EidosLoom.Gpu;
 using EidosLoom.Model;
 
-// Chunk AA/AB adapter probe — wall-clock measurement harness for the CUDA decode
+// Chunk AA-AC adapter probe — wall-clock measurement harness for the CUDA decode
 // adapter (tools/adaptprobe, dev tooling — not part of the solution). Times the
 // full 12-level ladder on the real device, prints deterministic fingerprints +
 // the decoded grid, and (since chunk AB-1) measures the per-launch HOST cost of
@@ -14,7 +14,7 @@ internal static class AdaptProbe
 {
     private static int Main()
     {
-        Console.WriteLine("=== EidosLoom adapter probe (chunk AA/AB) ===");
+        Console.WriteLine("=== EidosLoom adapter probe (chunk AA/AB/AC) ===");
 
         string modelsDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -59,6 +59,7 @@ internal static class AdaptProbe
             result = adapter.Generate(prefix ?? new int[w.PrefixLen]);
             genSw.Stop();
             Console.WriteLine($">>> Generate (full 12-level ladder): {genSw.ElapsedMilliseconds} ms <<<");
+            double ladderWallMs = genSw.Elapsed.TotalMilliseconds;
 
             // Proof the ladder really ran: deterministic fingerprints + the
             // decoded grid (compare against the committed reference when the
@@ -164,7 +165,117 @@ internal static class AdaptProbe
                 double hostMs = totalLaunches * perLaunchUs / 1000.0;
                 Console.WriteLine($"host launch cost (BiasAdd 1x512 async x{nLaunches}): {perLaunchUs:F2} us/launch");
                 Console.WriteLine($"ladder launches: {totalLaunches} ({gemms} GEMM + {other} small)");
-                Console.WriteLine($"=> estimated host launch overhead: {hostMs:F0} ms (ladder wall was ~206 ms)");
+                Console.WriteLine($"=> estimated host launch overhead: {hostMs:F0} ms (ladder wall {ladderWallMs:F0} ms)");
+            }
+
+            // ---- chunk AC-0: GEMM throughput breakdown ----
+            // AB-2 left the ladder close to kernel-bound (~27 ms launch overhead
+            // inside a 124 ms wall). Measures every RunBlocks GEMM shape at its
+            // exact size with the SHIPPED kernels and reports the estimated GEMM
+            // GPU time as a fraction of the ladder wall — the evidence for the
+            // next lever (tensor-core/fp16 GEMM vs pipeline work). Occurrences
+            // mirror the adapter: 96 RunBlocks layer instances (12 levels x 8
+            // layers), each running the six shapes once at t = prefix + level.
+            {
+                int[] acLevels = [1, 2, 4, 6, 9, 13, 18, 26, 37, 50, 67, 89];
+                const int acIters = 100;
+                double gemmTotalMs = 0;
+
+                void Time(string family, int t, double flop, Action launch)
+                {
+                    launch();
+                    context.Synchronize(); // JIT + warm-up
+                    Stopwatch sw = Stopwatch.StartNew();
+                    for (int it = 0; it < acIters; it++) launch();
+                    context.Synchronize();
+                    sw.Stop();
+                    double perCallMs = sw.Elapsed.TotalMilliseconds / acIters;
+                    double tflops = 2.0 * flop / (perCallMs / 1000.0) / 1e12;
+                    double totalMs = perCallMs * 8; // 8 layer instances per level
+                    gemmTotalMs += totalMs;
+                    Console.WriteLine($"  {family,-9} t={t,3}: {perCallMs:F3} ms/call {tflops:F2} TF/s x8 = {totalMs:F1} ms");
+                }
+
+                foreach (int len in acLevels)
+                {
+                    int t = 91 + len;
+
+                    // QKV projection: (t,512) @ (1536,512)^T -> (t,1536)
+                    {
+                        float[] a = new float[t * 512], b = new float[1536 * 512];
+                        Fill(a); Fill(b);
+                        using GpuBuffer da = GpuBuffer.Allocate(context, a.Length);
+                        using GpuBuffer db = GpuBuffer.Allocate(context, b.Length);
+                        using GpuBuffer dc = GpuBuffer.Allocate(context, t * 1536);
+                        da.UploadFrom(a); db.UploadFrom(b);
+                        Time("qkv", t, (double)t * 1536 * 512,
+                            () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, da, db, dc, t, 512, 1536));
+                    }
+
+                    // scores: batch 8 x (t,64) @ (t,64)^T -> (t,t) — batched TN
+                    {
+                        float[] a = new float[8 * t * 64], b = new float[8 * t * 64];
+                        Fill(a); Fill(b);
+                        using GpuBuffer da = GpuBuffer.Allocate(context, a.Length);
+                        using GpuBuffer db = GpuBuffer.Allocate(context, b.Length);
+                        using GpuBuffer dc = GpuBuffer.Allocate(context, 8 * t * t);
+                        da.UploadFrom(a); db.UploadFrom(b);
+                        Time("scores", t, (double)8 * t * t * 64,
+                            () => GpuGemmTiledOps.MatMulTransposedBF32TiledBatched(context, da, db, dc, t, 64, t, 8));
+                    }
+
+                    // pv: batch 8 x (t,t) @ (t,64) -> (t,64) — NN batched (existing kernel)
+                    {
+                        float[] a = new float[8 * t * t], b = new float[8 * t * 64];
+                        Fill(a); Fill(b);
+                        using GpuBuffer da = GpuBuffer.Allocate(context, a.Length);
+                        using GpuBuffer db = GpuBuffer.Allocate(context, b.Length);
+                        using GpuBuffer dc = GpuBuffer.Allocate(context, 8 * t * 64);
+                        da.UploadFrom(a); db.UploadFrom(b);
+                        Time("pv", t, (double)8 * t * 64 * t,
+                            () => GpuKernels.SgemmF32NnBatched(context, da, db, dc, t, 64, t, 8));
+                    }
+
+                    // c_proj: (t,512) @ (512,512)^T -> (t,512)
+                    {
+                        float[] a = new float[t * 512], b = new float[512 * 512];
+                        Fill(a); Fill(b);
+                        using GpuBuffer da = GpuBuffer.Allocate(context, a.Length);
+                        using GpuBuffer db = GpuBuffer.Allocate(context, b.Length);
+                        using GpuBuffer dc = GpuBuffer.Allocate(context, t * 512);
+                        da.UploadFrom(a); db.UploadFrom(b);
+                        Time("cproj", t, (double)t * 512 * 512,
+                            () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, da, db, dc, t, 512, 512));
+                    }
+
+                    // fc: (t,512) @ (2048,512)^T -> (t,2048)
+                    {
+                        float[] a = new float[t * 512], b = new float[2048 * 512];
+                        Fill(a); Fill(b);
+                        using GpuBuffer da = GpuBuffer.Allocate(context, a.Length);
+                        using GpuBuffer db = GpuBuffer.Allocate(context, b.Length);
+                        using GpuBuffer dc = GpuBuffer.Allocate(context, t * 2048);
+                        da.UploadFrom(a); db.UploadFrom(b);
+                        Time("fc", t, (double)t * 2048 * 512,
+                            () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, da, db, dc, t, 512, 2048));
+                    }
+
+                    // mlp: (t,2048) @ (512,2048)^T -> (t,512)
+                    {
+                        float[] a = new float[t * 2048], b = new float[512 * 2048];
+                        Fill(a); Fill(b);
+                        using GpuBuffer da = GpuBuffer.Allocate(context, a.Length);
+                        using GpuBuffer db = GpuBuffer.Allocate(context, b.Length);
+                        using GpuBuffer dc = GpuBuffer.Allocate(context, t * 512);
+                        da.UploadFrom(a); db.UploadFrom(b);
+                        Time("mlp", t, (double)t * 512 * 2048,
+                            () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, da, db, dc, t, 2048, 512));
+                    }
+                }
+
+                Console.WriteLine($"=> estimated GEMM GPU time: {gemmTotalMs:F0} ms " +
+                                  $"of the {ladderWallMs:F0} ms ladder wall ({gemmTotalMs / ladderWallMs * 100:F0}%)");
+                Console.WriteLine("   (non-RunBlocks GEMMs: ~37 small launches, not measured — bounded by the head shapes)");
             }
         }
 
@@ -199,5 +310,11 @@ internal static class AdaptProbe
         }
 
         return null;
+    }
+
+    /// <summary>Deterministic bounded filler for probe operands (same recipe as the QKV block).</summary>
+    private static void Fill(float[] a)
+    {
+        for (int i = 0; i < a.Length; i++) a[i] = (float)((i * 2654435761u) % 1000) / 1000f - 0.5f;
     }
 }
