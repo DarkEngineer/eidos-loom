@@ -575,6 +575,23 @@ or native libraries).
   AC-2 candidates: wider register tiling (safe, moderate) or tf32 tensor
   cores (large win, decision-level quality gates per the chunk-Z precedent).
   Numbers and caveats in [`docs/benchmarks.md`](benchmarks.md).
+* **Phase 3s — wider-register-tile TN GEMM (chunk AC-2).**
+  AC-1 falsified latency and pointed at the instruction mix (4 shared loads
+  per 4 FMAs). The w4 kernel (`matmul_transposed_b_f32_tiled_w4`) keeps the
+  32×32 block tile, grid and parameter contract but runs 64 threads (8×8)
+  each computing a 4×4 register sub-tile: 8 shared loads + 16 FMAs per k
+  (2 FMAs per load). tileA padded to stride 17 (bank-conflict-free A reads);
+  tileB keeps stride 32 (broadcast reads). Accumulation order matches the
+  single kernel, so the output is **bitwise identical** — asserted by
+  `SequenceEqual` on 8 shapes plus the oracle gate. Two kernel defects
+  (float-unit shared stores; a store base that lost its row term) were found
+  by the device loop and localized with probe diagnostics (diff histogram +
+  structured-input cases); fixed and device-verified: 0/199,680 diffs vs the
+  single kernel, 4/4 GemmTiled facts. **A/B verdict: 49 ms vs 41 ms (1.20x
+  median of 3)** on qkv+fc+mlp. The four per-layer TN GEMMs (qkv/cproj/fc/
+  mlp proj) now use w4; cold sites (embeddings, head) stay single.
+  Ladder: 124 ms → 116 ms (median of 3). Numbers and caveats in
+  [`docs/benchmarks.md`](benchmarks.md).
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this

@@ -301,3 +301,53 @@ latency behind FMAs buys nothing. The fp32 headroom (1.0-1.75 TF/s vs 11+
 peak) lives in the instruction mix: the inner loop does 4 shared loads per 4
 FMAs. The levers that remain are wider register tiling (more FMAs per shared
 load) or tensor cores (tf32/fp16 MMA) — AC-2 decides on that evidence.
+
+## GPU device measurements — wider-register-tile TN GEMM (chunk AC-2, 2027-01-01)
+
+AC-1 falsified global latency and pointed at the instruction mix: 4 shared
+loads per 4 FMAs. Chunk AC-2 doubles the FMA-to-load ratio with a wider
+register sub-tile — pure fp32, no tensor cores, bitwise-identical output.
+
+**Kernel:** `matmul_transposed_b_f32_tiled_w4` — same 32×32 block tile, grid
+and parameter contract as the AA kernel, but 64 threads (8×8) each compute a
+4×4 register sub-tile → 8 shared loads + 16 FMAs per k (2 FMAs per load vs 1
+before). tileA is padded to stride 17 so the four distinct-row A reads per
+warp hit four distinct banks; tileB keeps stride 32 (B reads are `tx`
+broadcasts — conflict-free). Accumulation order matches the single kernel, so
+the output is **bitwise identical** — the test asserts `SequenceEqual` against
+the single kernel on 8 shapes plus the oracle 1e-2 gate.
+
+**Device debugging (two defects, both found by the device loop):** the
+cooperative fills first used float-unit shared addresses (misaligned
+`st.shared.f32` abort at odd `tx`); after the byte fix, the tileA store base
+lost its row term (a `shl` overwrote `ty*272` instead of adding `tx*8`),
+piling every A store into tile rows 0-3 — rows 16-31 unwritten, warp 0
+nondeterministic. Probe instrumentation (diff histogram + six structured-input
+cases) localized each defect. Final state on the RTX 3060: 0/199,680 diffs vs
+the single kernel at m=130 k=512 n=1536, 4/4 GemmTiled facts.
+
+**Measured A/B (probe, exact ladder shapes, 100 iters per kernel per shape):**
+
+| | single | wider-tile | ratio |
+|---|---|---|---|
+| qkv + fc + mlp, all 12 levels | 49 ms | 41 ms | **1.20x** |
+
+Median of 3 runs; stable at 1.17-1.20x across 6 runs total. Per family:
+qkv 1.31-1.48x, fc 1.32-1.51x, mlp 1.04-1.32x.
+
+**Adapter swap:** the four per-layer TN GEMMs (qkv, cproj, fc, mlp proj) now
+call the w4 kernel; cold sites (prefix/level-0 embeddings, wte projection,
+head) keep the single kernel. Bitwise-identical output keeps every gate's
+exact meaning — device gates pass with the swap (codes EXACT, logits/zhats
+within gate, grid EXACT).
+
+**Ladder (full 12-level generation, probe, median of 3):** 124 ms → **116 ms**
+(1.07x; one 138 ms outlier excluded by the median). The GEMM-only 1.20x
+dilutes as expected: launch overhead (20 ms) and small kernels are unchanged.
+
+**Conclusion:** the instruction-mix hypothesis is confirmed — 2 FMAs per load
+bought 1.20x on the dominant families, where the latency fix (AC-1) bought
+1.01x. The kernel remains issue/occupancy-bound; the remaining fp32 headroom
+(11+ TF/s peak vs ~1.7 achieved) needs tensor cores (tf32 MMA), which per the
+chunk-Z precedent requires decision-level quality gates — a follow-up only if
+GEMM stays a significant share of the wall.
