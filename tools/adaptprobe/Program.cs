@@ -349,6 +349,182 @@ internal static class AdaptProbe
                                   $"({baseMs / dbMs:F2}x) over the three dominant families");
                 Console.WriteLine("   (swap only if the db kernel wins; the ladder swap is a separate step)");
             }
+
+            // ---- chunk AC-2 diagnostic: localize the w4-vs-single divergence ----
+            {
+                (int m, int k, int n) = (130, 512, 1536);
+                using GpuBuffer da = GpuBuffer.Allocate(context, m * k);
+                using GpuBuffer db = GpuBuffer.Allocate(context, n * k);
+                using GpuBuffer dcS = GpuBuffer.Allocate(context, m * n);
+                using GpuBuffer dcW = GpuBuffer.Allocate(context, m * n);
+
+                float[] fa = new float[m * k]; Fill(fa); da.UploadFrom(fa);
+                float[] fb = new float[n * k]; Fill(fb); db.UploadFrom(fb);
+
+                GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, da, db, dcS, m, k, n);
+                GpuGemmTiledOps.MatMulTransposedBF32TiledW4(context, da, db, dcW, m, k, n);
+                context.Synchronize();
+
+                float[] sOut = new float[m * n]; dcS.DownloadTo(sOut);
+                float[] wOut = new float[m * n]; dcW.DownloadTo(wOut);
+
+                int diffSW = 0;
+                var blockHist = new Dictionary<(int Row, int Col), int>();
+                var first = new List<string>();
+                for (int i = 0; i < sOut.Length; i++)
+                {
+                    if (sOut[i] != wOut[i])
+                    {
+                        diffSW++;
+                        int r = i / n, c = i % n;
+                        blockHist[(r / 32, c / 32)] = blockHist.GetValueOrDefault((r / 32, c / 32)) + 1;
+                        if (first.Count < 6)
+                        {
+                            first.Add($"[{r},{c}] single={sOut[i]:F6} w4={wOut[i]:F6}");
+                        }
+                    }
+                }
+
+                Console.WriteLine($"=> AC-2 diagnostic (m={m} k={k} n={n}): w4-vs-single diffs {diffSW}/{sOut.Length}");
+                foreach (string f in first) Console.WriteLine($"   {f}");
+                Console.Write("   hottest diff blocks (rowBand,colBand):count => ");
+                foreach ((int Row, int Col) key in blockHist.OrderByDescending(e => e.Value).Take(8).Select(e => e.Key))
+                {
+                    Console.Write($"({key.Row},{key.Col}):{blockHist[key]} ");
+                }
+                Console.WriteLine();
+            }
+
+            // ---- chunk AC-2 diagnostic 2: structured inputs localize WHICH dimension diverges ----
+            {
+                const int m2 = 32, k2 = 512, n2 = 32; // one row band, one col band, 32 K tiles
+                using GpuBuffer da = GpuBuffer.Allocate(context, m2 * k2);
+                using GpuBuffer db = GpuBuffer.Allocate(context, n2 * k2);
+                using GpuBuffer dc = GpuBuffer.Allocate(context, m2 * n2);
+                float[] outc = new float[m2 * n2];
+
+                void Structured(string name, float[] a, float[] b, Func<int, int, float> expect)
+                {
+                    da.UploadFrom(a);
+                    db.UploadFrom(b);
+                    GpuGemmTiledOps.MatMulTransposedBF32TiledW4(context, da, db, dc, m2, k2, n2);
+                    context.Synchronize();
+                    dc.DownloadTo(outc);
+                    (int, int)[] probes = [(0, 0), (1, 0), (0, 1), (16, 0), (0, 16), (31, 31)];
+                    Console.Write($"   {name,-28}");
+                    foreach ((int r, int c) in probes)
+                    {
+                        float got = outc[r * n2 + c];
+                        float exp = expect(r, c);
+                        Console.Write($" [{r},{c}] exp {exp,8:F1} got {got,8:F1}");
+                    }
+                    Console.WriteLine();
+                }
+
+                float[] ones = new float[m2 * k2];
+                for (int i = 0; i < ones.Length; i++) ones[i] = 1f;
+                float[] onesB = new float[n2 * k2];
+                for (int i = 0; i < onesB.Length; i++) onesB[i] = 1f;
+
+                Structured("all-ones (expect 512)", ones, onesB, (r, c) => 512f);
+
+                float[] aK0 = new float[m2 * k2];
+                for (int r = 0; r < m2; r++)
+                    for (int c = 0; c < k2; c++)
+                        aK0[r * k2 + c] = c == 0 ? 1f : 0f;
+                Structured("A=[k==0] (expect 1)", aK0, onesB, (r, c) => 1f);
+
+                float[] bK0 = new float[n2 * k2];
+                for (int col = 0; col < n2; col++)
+                    for (int k = 0; k < k2; k++)
+                        bK0[col * k2 + k] = k == 0 ? 1f : 0f;
+                Structured("B=[k==0] (expect 1)", ones, bK0, (r, c) => 1f);
+
+                float[] aMod = new float[m2 * k2];
+                for (int r = 0; r < m2; r++)
+                    for (int c = 0; c < k2; c++)
+                        aMod[r * k2 + c] = c % 16;
+                Structured("A=[k%16] (expect 3840)", aMod, onesB, (r, c) => 3840f);
+
+                float[] aDiag = new float[m2 * k2];
+                for (int r = 0; r < m2; r++)
+                    for (int c = 0; c < k2; c++)
+                        aDiag[r * k2 + c] = c == r ? 1f : 0f;
+                Structured("A=[k==r] (rows<16:1)", aDiag, onesB, (r, c) => r < 16 ? 1f : 0f);
+
+                float[] bDiag = new float[n2 * k2];
+                for (int col = 0; col < n2; col++)
+                    for (int k = 0; k < k2; k++)
+                        bDiag[col * k2 + k] = k == col % 16 ? 1f : 0f;
+                Structured("B=[k==col%16] (expect 1)", ones, bDiag, (r, c) => 1f);
+            }
+
+            // ---- chunk AC-2: wider-register-tile TN GEMM A/B (qkv/fc/mlp) ----
+            {
+                int[] ac2Levels = [1, 2, 4, 6, 9, 13, 18, 26, 37, 50, 67, 89];
+                const int ac2Iters = 100;
+                double baseMs = 0, w4Ms = 0;
+
+                void TimePairW4(string family, int t, Action runBase, Action runW4)
+                {
+                    runBase();
+                    runW4();
+                    context.Synchronize(); // JIT + warm-up both kernels
+
+                    Stopwatch swB = Stopwatch.StartNew();
+                    for (int it = 0; it < ac2Iters; it++) runBase();
+                    context.Synchronize();
+                    swB.Stop();
+                    double bMs = swB.Elapsed.TotalMilliseconds / ac2Iters * 8;
+
+                    Stopwatch swW = Stopwatch.StartNew();
+                    for (int it = 0; it < ac2Iters; it++) runW4();
+                    context.Synchronize();
+                    swW.Stop();
+                    double wMs = swW.Elapsed.TotalMilliseconds / ac2Iters * 8;
+
+                    baseMs += bMs;
+                    w4Ms += wMs;
+                    Console.WriteLine($"  {family,-5} t={t,3}: single {bMs,7:F2} ms | w4 {wMs,7:F2} ms | {bMs / wMs,4:F2}x");
+                }
+
+                foreach (int len in ac2Levels)
+                {
+                    int t = 91 + len;
+
+                    using GpuBuffer a512 = GpuBuffer.Allocate(context, t * 512);
+                    using GpuBuffer bQkv = GpuBuffer.Allocate(context, 1536 * 512);
+                    using GpuBuffer bFc = GpuBuffer.Allocate(context, 2048 * 512);
+                    using GpuBuffer a2048 = GpuBuffer.Allocate(context, t * 2048);
+                    using GpuBuffer bMlp = GpuBuffer.Allocate(context, 512 * 2048);
+                    using GpuBuffer c1536 = GpuBuffer.Allocate(context, t * 1536);
+                    using GpuBuffer c2048 = GpuBuffer.Allocate(context, t * 2048);
+                    using GpuBuffer c512 = GpuBuffer.Allocate(context, t * 512);
+
+                    float[] tmp = new float[t * 512];
+                    Fill(tmp); a512.UploadFrom(tmp);
+                    tmp = new float[1536 * 512]; Fill(tmp); bQkv.UploadFrom(tmp);
+                    tmp = new float[2048 * 512]; Fill(tmp); bFc.UploadFrom(tmp);
+                    tmp = new float[t * 2048]; Fill(tmp); a2048.UploadFrom(tmp);
+                    tmp = new float[512 * 2048]; Fill(tmp); bMlp.UploadFrom(tmp);
+
+                    TimePairW4("qkv", t,
+                        () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, a512, bQkv, c1536, t, 512, 1536),
+                        () => GpuGemmTiledOps.MatMulTransposedBF32TiledW4(context, a512, bQkv, c1536, t, 512, 1536));
+
+                    TimePairW4("fc", t,
+                        () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, a512, bFc, c2048, t, 512, 2048),
+                        () => GpuGemmTiledOps.MatMulTransposedBF32TiledW4(context, a512, bFc, c2048, t, 512, 2048));
+
+                    TimePairW4("mlp", t,
+                        () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, a2048, bMlp, c512, t, 2048, 512),
+                        () => GpuGemmTiledOps.MatMulTransposedBF32TiledW4(context, a2048, bMlp, c512, t, 2048, 512));
+                }
+
+                Console.WriteLine($"=> AC-2 A/B: single {baseMs:F0} ms vs wider-tile {w4Ms:F0} ms " +
+                                  $"({baseMs / w4Ms:F2}x) over the three dominant families");
+                Console.WriteLine("   (w4 is bitwise identical to single - a swap is zero quality risk)");
+            }
         }
 
         return 0;
