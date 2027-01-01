@@ -277,6 +277,78 @@ internal static class AdaptProbe
                                   $"of the {ladderWallMs:F0} ms ladder wall ({gemmTotalMs / ladderWallMs * 100:F0}%)");
                 Console.WriteLine("   (non-RunBlocks GEMMs: ~37 small launches, not measured — bounded by the head shapes)");
             }
+
+            // ---- chunk AC-1: double-buffered TN GEMM A/B (qkv/fc/mlp) ----
+            // Measures the new matmul_transposed_b_f32_tiled_db against the
+            // shipped single-buffered kernel on the three families AC-0
+            // identified as dominant (84% of GEMM time), at the exact ladder
+            // shapes. The db kernel is bitwise identical to the single one, so
+            // a swap is zero quality risk — the only question is speed.
+            {
+                int[] ac1Levels = [1, 2, 4, 6, 9, 13, 18, 26, 37, 50, 67, 89];
+                const int ac1Iters = 100;
+                double baseMs = 0, dbMs = 0;
+
+                void TimePair(string family, int t, Action runBase, Action runDb)
+                {
+                    runBase();
+                    runDb();
+                    context.Synchronize(); // JIT + warm-up both kernels
+
+                    Stopwatch swB = Stopwatch.StartNew();
+                    for (int it = 0; it < ac1Iters; it++) runBase();
+                    context.Synchronize();
+                    swB.Stop();
+                    double bMs = swB.Elapsed.TotalMilliseconds / ac1Iters * 8;
+
+                    Stopwatch swD = Stopwatch.StartNew();
+                    for (int it = 0; it < ac1Iters; it++) runDb();
+                    context.Synchronize();
+                    swD.Stop();
+                    double dMs = swD.Elapsed.TotalMilliseconds / ac1Iters * 8;
+
+                    baseMs += bMs;
+                    dbMs += dMs;
+                    Console.WriteLine($"  {family,-5} t={t,3}: single {bMs,7:F2} ms | db {dMs,7:F2} ms | {bMs / dMs,4:F2}x");
+                }
+
+                foreach (int len in ac1Levels)
+                {
+                    int t = 91 + len;
+
+                    using GpuBuffer a512 = GpuBuffer.Allocate(context, t * 512);
+                    using GpuBuffer bQkv = GpuBuffer.Allocate(context, 1536 * 512);
+                    using GpuBuffer bFc = GpuBuffer.Allocate(context, 2048 * 512);
+                    using GpuBuffer a2048 = GpuBuffer.Allocate(context, t * 2048);
+                    using GpuBuffer bMlp = GpuBuffer.Allocate(context, 512 * 2048);
+                    using GpuBuffer c1536 = GpuBuffer.Allocate(context, t * 1536);
+                    using GpuBuffer c2048 = GpuBuffer.Allocate(context, t * 2048);
+                    using GpuBuffer c512 = GpuBuffer.Allocate(context, t * 512);
+
+                    float[] tmp = new float[t * 512];
+                    Fill(tmp); a512.UploadFrom(tmp);
+                    tmp = new float[1536 * 512]; Fill(tmp); bQkv.UploadFrom(tmp);
+                    tmp = new float[2048 * 512]; Fill(tmp); bFc.UploadFrom(tmp);
+                    tmp = new float[t * 2048]; Fill(tmp); a2048.UploadFrom(tmp);
+                    tmp = new float[512 * 2048]; Fill(tmp); bMlp.UploadFrom(tmp);
+
+                    TimePair("qkv", t,
+                        () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, a512, bQkv, c1536, t, 512, 1536),
+                        () => GpuGemmTiledOps.MatMulTransposedBF32TiledDb(context, a512, bQkv, c1536, t, 512, 1536));
+
+                    TimePair("fc", t,
+                        () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, a512, bFc, c2048, t, 512, 2048),
+                        () => GpuGemmTiledOps.MatMulTransposedBF32TiledDb(context, a512, bFc, c2048, t, 512, 2048));
+
+                    TimePair("mlp", t,
+                        () => GpuGemmTiledOps.MatMulTransposedBF32Tiled(context, a2048, bMlp, c512, t, 2048, 512),
+                        () => GpuGemmTiledOps.MatMulTransposedBF32TiledDb(context, a2048, bMlp, c512, t, 2048, 512));
+                }
+
+                Console.WriteLine($"=> AC-1 A/B: single {baseMs:F0} ms vs double-buffered {dbMs:F0} ms " +
+                                  $"({baseMs / dbMs:F2}x) over the three dominant families");
+                Console.WriteLine("   (swap only if the db kernel wins; the ladder swap is a separate step)");
+            }
         }
 
         return 0;
