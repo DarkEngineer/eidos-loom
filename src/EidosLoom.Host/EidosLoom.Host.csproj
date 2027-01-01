@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\EidosLoom.Engine\EidosLoom.Engine.csproj" />
+    <ProjectReference Include="..\EidosLoom.Backends.Managed\EidosLoom.Backends.Managed.csproj" />
+    <ProjectReference Include="..\EidosLoom.Backends.Gpu\EidosLoom.Backends.Gpu.csproj" />
+    <ProjectReference Include="..\EidosLoom.Model\EidosLoom.Model.csproj" />
+  </ItemGroup>
+
+</Project>
