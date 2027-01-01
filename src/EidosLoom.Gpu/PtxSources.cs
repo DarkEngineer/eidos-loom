@@ -1423,6 +1423,303 @@ EXIT:
 }
 """;
 
+    /// <summary>
+    /// sgemm_f32_tn_batched — the chunk-AA tiled transposed-B GEMM with a grid-z
+    /// batch index (chunk AB-2): `batch` independent C[M,N] = A[M,K] · B[N,K]^T
+    /// problems packed contiguously (A [batch,M,K], B [batch,N,K], C [batch,M,N],
+    /// row-major fp32) — the head-major attention layout the fused prep produces.
+    /// Strides are derived in-kernel from M/N/K, so the parameter layout is
+    /// identical to the single TN GEMM. Launched with grid
+    /// (ceil(N/32), ceil(M/32), batch) and 256 threads.
+    /// </summary>
+    public const string SgemmF32TnBatched = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry sgemm_f32_tn_batched(
+    .param .u64 paramA,
+    .param .u64 paramB,
+    .param .u64 paramC,
+    .param .u32 paramM,
+    .param .u32 paramK,
+    .param .u32 paramN)
+{
+    .shared .align 4 .f32 tileA[512]; // [32][16]: A rows x K-step
+    .shared .align 4 .f32 tileB[512]; // [16][32]: K-step x B rows (= C cols)
+
+    .reg .pred  %p<6>;
+    .reg .u32   %r<34>;
+    .reg .f32   %f<14>;
+    .reg .u64   %rd<10>;
+
+    ld.param.u64 %rd1, [paramA];
+    ld.param.u64 %rd2, [paramB];
+    ld.param.u64 %rd3, [paramC];
+    ld.param.u32 %r1, [paramM];
+    ld.param.u32 %r2, [paramK];
+    ld.param.u32 %r3, [paramN];
+
+    // Strided-batch offsets: A [batch,M,K], B [batch,N,K], C [batch,M,N]
+    // contiguous; strides derived from M/N/K, batch index from %ctaid.z.
+    mov.u32 %r31, %ctaid.z;
+    mul.lo.u32 %r32, %r1, %r2;       // strideA = M*K
+    mul.lo.u32 %r32, %r32, 4;        // ... in bytes
+    mul.wide.u32 %rd4, %r31, %r32;   // z * strideA (u64)
+    add.u64 %rd1, %rd1, %rd4;
+    mul.lo.u32 %r32, %r3, %r2;       // strideB = N*K (TN: b is [n, k])
+    mul.lo.u32 %r32, %r32, 4;
+    mul.wide.u32 %rd4, %r31, %r32;
+    add.u64 %rd2, %rd2, %rd4;
+    mul.lo.u32 %r32, %r1, %r3;       // strideC = M*N
+    mul.lo.u32 %r32, %r32, 4;
+    mul.wide.u32 %rd4, %r31, %r32;
+    add.u64 %rd3, %rd3, %rd4;
+
+    mov.u32 %r4, %tid.x;       // 0..255 (1D block, 16x16)
+    shr.u32 %r5, %r4, 4;       // ty = 0..15
+    and.b32 %r4, %r4, 15;      // tx = 0..15
+    mov.u32 %r6, %ctaid.x;     // bx: N tile
+    mov.u32 %r7, %ctaid.y;     // by: M tile
+
+    shl.b32 %r8, %r6, 5;
+    add.u32 %r8, %r8, %r4;     // col0 = bx*32 + tx
+    add.u32 %r9, %r8, 16;      // col1 = col0 + 16
+    shl.b32 %r10, %r7, 5;
+    add.u32 %r10, %r10, %r5;   // row0 = by*32 + ty
+    add.u32 %r11, %r10, 16;    // row1 = row0 + 16
+
+    mov.u32 %r21, tileA;
+    mov.u32 %r22, tileB;
+
+    // Precomputed shared-store offsets
+    shl.b32 %r12, %r5, 4;
+    add.u32 %r12, %r12, %r4;
+    shl.b32 %r13, %r12, 2;      // offA0 = (ty*16 + tx)*4
+    add.u32 %r14, %r13, 1024;   // offA1 = offA0 + 256*4 (row + 16)
+
+    shl.b32 %r15, %r5, 5;
+    add.u32 %r15, %r15, %r4;
+    shl.b32 %r16, %r15, 2;      // offB0 = (ty*32 + tx)*4
+    add.u32 %r17, %r16, 64;     // offB1 = offB0 + 16*4 (col + 16)
+
+    mov.f32 %f1, 0f00000000;    // c00
+    mov.f32 %f2, 0f00000000;    // c01
+    mov.f32 %f3, 0f00000000;    // c10
+    mov.f32 %f4, 0f00000000;    // c11
+
+    mov.u32 %r18, 0;            // t: K-tile cursor
+
+T_LOOP:
+    setp.ge.u32 %p1, %r18, %r2;
+    @%p1 bra T_DONE;
+
+    add.u32 %r19, %r18, %r4;    // a_col = t + tx
+    setp.lt.u32 %p3, %r19, %r2;
+
+    // A[row0, t+tx] -> tileA[ty][tx] (zero-filled out of bounds)
+    setp.lt.u32 %p2, %r10, %r1;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f5, 0f00000000;
+    @!%p2 bra S_A0;
+    mad.lo.u32 %r20, %r10, %r2, %r19;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f5, [%rd5];
+S_A0:
+    add.u32 %r23, %r21, %r13;
+    st.shared.f32 [%r23], %f5;
+
+    // A[row1, t+tx] -> tileA[ty+16][tx]
+    setp.lt.u32 %p2, %r11, %r1;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f6, 0f00000000;
+    @!%p2 bra S_A1;
+    mad.lo.u32 %r20, %r11, %r2, %r19;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f6, [%rd5];
+S_A1:
+    add.u32 %r23, %r21, %r14;
+    st.shared.f32 [%r23], %f6;
+
+    // B[col0, t+ty] -> tileB[ty][tx] — TN layout: b is [n, k] row-major, so the
+    // address is col0*k + (t+ty); reads are strided by k and the shared tile
+    // absorbs the transpose (zero-filled out of bounds)
+    add.u32 %r24, %r18, %r5;    // b_k = t + ty
+    setp.lt.u32 %p4, %r24, %r2;
+    setp.lt.u32 %p2, %r8, %r3;
+    and.pred %p2, %p2, %p4;
+    mov.f32 %f7, 0f00000000;
+    @!%p2 bra S_B0;
+    mad.lo.u32 %r20, %r8, %r2, %r24;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f7, [%rd5];
+S_B0:
+    add.u32 %r23, %r22, %r16;
+    st.shared.f32 [%r23], %f7;
+
+    // B[col1, t+ty] -> tileB[ty][tx+16]
+    setp.lt.u32 %p2, %r9, %r3;
+    and.pred %p2, %p2, %p4;
+    mov.f32 %f8, 0f00000000;
+    @!%p2 bra S_B1;
+    mad.lo.u32 %r20, %r9, %r2, %r24;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f8, [%rd5];
+S_B1:
+    add.u32 %r23, %r22, %r17;
+    st.shared.f32 [%r23], %f8;
+
+    bar.sync 0;
+
+    // Inner K loop: k = 0..15 (zero-padded tail costs nothing)
+    mov.u32 %r25, 0;
+K_LOOP:
+    setp.ge.u32 %p1, %r25, 16;
+    @%p1 bra K_DONE;
+
+    // a0 = tileA[ty][k], a1 = tileA[ty+16][k]
+    shl.b32 %r26, %r5, 4;
+    add.u32 %r26, %r26, %r25;
+    shl.b32 %r26, %r26, 2;
+    add.u32 %r27, %r21, %r26;
+    ld.shared.f32 %f9, [%r27];
+    add.u32 %r27, %r27, 1024;
+    ld.shared.f32 %f10, [%r27];
+
+    // b0 = tileB[k][tx], b1 = tileB[k][tx+16]
+    shl.b32 %r28, %r25, 5;
+    add.u32 %r28, %r28, %r4;
+    shl.b32 %r28, %r28, 2;
+    add.u32 %r29, %r22, %r28;
+    ld.shared.f32 %f11, [%r29];
+    add.u32 %r29, %r29, 64;
+    ld.shared.f32 %f12, [%r29];
+
+    fma.rn.f32 %f1, %f9, %f11, %f1;
+    fma.rn.f32 %f2, %f9, %f12, %f2;
+    fma.rn.f32 %f3, %f10, %f11, %f3;
+    fma.rn.f32 %f4, %f10, %f12, %f4;
+
+    add.u32 %r25, %r25, 1;
+    bra K_LOOP;
+K_DONE:
+    bar.sync 0;
+    add.u32 %r18, %r18, 16;
+    bra T_LOOP;
+T_DONE:
+    setp.lt.u32 %p2, %r10, %r1;   // row0 < M
+    setp.lt.u32 %p3, %r11, %r1;   // row1 < M
+    setp.lt.u32 %p4, %r8, %r3;    // col0 < N
+    setp.lt.u32 %p5, %r9, %r3;    // col1 < N
+
+    and.pred %p1, %p2, %p4;
+    @!%p1 bra ST01;
+    mad.lo.u32 %r30, %r10, %r3, %r8;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f1;
+ST01:
+    and.pred %p1, %p2, %p5;
+    @!%p1 bra ST10;
+    mad.lo.u32 %r30, %r10, %r3, %r9;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f2;
+ST10:
+    and.pred %p1, %p3, %p4;
+    @!%p1 bra ST11;
+    mad.lo.u32 %r30, %r11, %r3, %r8;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f3;
+ST11:
+    and.pred %p1, %p3, %p5;
+    @!%p1 bra EXIT;
+    mad.lo.u32 %r30, %r11, %r3, %r9;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f4;
+EXIT:
+    ret;
+}
+""";
+
+    /// <summary>
+    /// head_scatter_all_f32 — fused head scatter (chunk AB-2): copies the
+    /// head-major pv output (nh, t, hd) into the interleaved (t, nh*hd)
+    /// attention buffer — out[r, h*hd + d] = in[h, r, d] — in ONE launch
+    /// (the per-head scatter was 8 launches per layer). One thread per
+    /// (row, head) item (items = t*nh), serial hd copy. Parameters: in, out
+    /// (u64), then t, g, hd, nh (u32). Launched 1-D with ceil(t*nh/256) blocks.
+    /// </summary>
+    public const string HeadScatterAllF32 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry head_scatter_all_f32(
+    .param .u64 paramIn,
+    .param .u64 paramOut,
+    .param .u32 paramT,
+    .param .u32 paramG,
+    .param .u32 paramHd,
+    .param .u32 paramNh)
+{
+    .reg .pred %p<4>;
+    .reg .u32  %r<16>;
+    .reg .u64  %rd<6>;
+    .reg .f32  %f<4>;
+
+    ld.param.u64 %rd1, [paramIn];
+    ld.param.u64 %rd2, [paramOut];
+    ld.param.u32 %r1, [paramT];
+    ld.param.u32 %r2, [paramG];
+    ld.param.u32 %r3, [paramHd];
+    ld.param.u32 %r4, [paramNh];
+
+    // ---- one thread per (row, head) item ----
+    mov.u32 %r5, %ctaid.x;
+    shl.b32 %r5, %r5, 8;
+    mov.u32 %r6, %tid.x;
+    add.u32 %r6, %r6, %r5;        // item
+    mul.lo.u32 %r7, %r1, %r4;     // items = t * nh
+    setp.ge.u32 %p1, %r6, %r7;
+    @%p1 bra EXIT;
+
+    div.u32 %r8, %r6, %r4;        // row
+    mul.lo.u32 %r9, %r8, %r4;
+    sub.u32 %r10, %r6, %r9;       // head
+
+    // inBase = (head*t + row)*hd ; outBase = row*g + head*hd
+    mul.lo.u32 %r11, %r10, %r1;
+    add.u32 %r11, %r11, %r8;
+    mul.lo.u32 %r11, %r11, %r3;   // inBase
+    mul.lo.u32 %r12, %r8, %r2;
+    mad.lo.u32 %r12, %r10, %r3, %r12;  // outBase
+
+    mul.wide.u32 %rd3, %r11, 4;
+    add.u64 %rd3, %rd1, %rd3;     // inAddr walk
+    mul.wide.u32 %rd4, %r12, 4;
+    add.u64 %rd4, %rd2, %rd4;     // outAddr walk
+    mov.u32 %r13, 0;              // d
+COPY:
+    ld.global.f32 %f1, [%rd3];
+    st.global.f32 [%rd4], %f1;
+    add.u64 %rd3, %rd3, 4;
+    add.u64 %rd4, %rd4, 4;
+    add.u32 %r13, %r13, 1;
+    setp.lt.u32 %p2, %r13, %r3;
+    @%p2 bra COPY;
+
+EXIT:
+    ret;
+}
+""";
+
     // -----------------------------------------------------------------------
     // argmax_rows (Chunk L): per-row first-max index (DenseOps.ArgMaxRows).
     // out[row] = the smallest column index attaining the row maximum — ties

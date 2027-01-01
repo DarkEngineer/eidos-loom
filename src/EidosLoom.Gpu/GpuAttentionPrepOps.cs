@@ -106,6 +106,58 @@ public static class GpuAttentionPrepOps
         LaunchWithParams(context, context.QkvPrepFunction, gridX, storage, offsets);
     }
 
+    /// <summary>
+    /// Fused head scatter (chunk AB-2): copies the head-major pv output
+    /// (nh, t, hd) into the interleaved (t, nh*hd) attention buffer —
+    /// out[r, h*hd + d] = in[h, r, d] — in ONE launch (the per-head scatter was
+    /// 8 launches per layer). outBuf must hold t*g floats with g = nh*hd.
+    /// Asynchronous: Synchronize before reading the output.
+    /// </summary>
+    public static unsafe void HeadScatterAllF32(
+        GpuComputeContext context, GpuBuffer vIn, GpuBuffer outBuf,
+        int t, int g, int hd, int nh)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(vIn);
+        ArgumentNullException.ThrowIfNull(outBuf);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(t);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(g);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hd);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nh);
+
+        if (vIn.LengthBytes < (long)nh * t * hd * 4)
+        {
+            throw new ArgumentException("the input GPU buffer is too small for nh*t*hd floats");
+        }
+
+        if (outBuf.LengthBytes < (long)t * g * 4)
+        {
+            throw new ArgumentException("the output GPU buffer is too small for t*g floats");
+        }
+
+        context.Bind();
+
+        // Parameter layout (matches the PTX signature byte for byte): 2 device
+        // pointers as u64, then t, g, hd, nh as u32.
+        Span<byte> storage = stackalloc byte[32];
+        Span<int> offsets = stackalloc int[6];
+        WritePointer(storage.Slice(0, 8), vIn.DevicePointer);
+        WritePointer(storage.Slice(8, 8), outBuf.DevicePointer);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(16, 4), t);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(20, 4), g);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(24, 4), hd);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(28, 4), nh);
+        offsets[0] = 0;
+        offsets[1] = 8;
+        offsets[2] = 16;
+        offsets[3] = 20;
+        offsets[4] = 24;
+        offsets[5] = 28;
+
+        int gridX = (t * nh + ThreadsPerBlock - 1) / ThreadsPerBlock;
+        LaunchWithParams(context, context.HeadScatterAllFunction, gridX, storage, offsets);
+    }
+
     private static void WritePointer(Span<byte> target, UIntPtr pointer)
         => BinaryPrimitives.WriteUInt64LittleEndian(target, pointer.ToUInt64());
 
