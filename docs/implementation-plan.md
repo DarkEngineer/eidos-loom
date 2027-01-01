@@ -556,6 +556,25 @@ or native libraries).
   ladder is close to kernel-bound again; the next lever is GEMM throughput
   (tensor cores / larger tiles), not launch count. Numbers and caveats in
   [`docs/benchmarks.md`](benchmarks.md).
+* **Phase 3s — GEMM throughput probe + double-buffered TN GEMM A/B (chunks AC-0/AC-1).**
+  AC-0 instrumented the adaptprobe with a per-shape GEMM breakdown (every
+  RunBlocks GEMM shape at its exact ladder size, shipped kernels, 100 iters
+  per shape): **GEMM = 57 ms of a 127 ms wall (45%)**; mlp + fc + qkv carry
+  84% of it at 1.0-1.75 TF/s (10-15% of fp32 peak); host launch overhead
+  re-measured at 9.82 µs/launch = 20 ms (15%). AC-1 tested the first
+  hypothesis — global-memory latency — with a double-buffered TN GEMM
+  (`matmul_transposed_b_f32_tiled_db`: two shared-tile pairs, ONE barrier
+  per K tile, loads of tile kt+16 overlap the compute of tile kt; output
+  **bitwise identical** to the single kernel, asserted by test and
+  device-verified on the RTX 3060). **A/B verdict: 49 ms vs 49 ms (1.01x) —
+  neutral; the latency hypothesis is falsified.** At these shapes the
+  kernel is issue/occupancy-bound: the inner loop does 4 shared loads per 4
+  FMAs, so the fp32 headroom lives in the instruction mix, not in load
+  latency. The db kernel ships as a verified additive op
+  (`GpuGemmTiledOps.MatMulTransposedBF32TiledDb`); **no adapter swap**.
+  AC-2 candidates: wider register tiling (safe, moderate) or tf32 tensor
+  cores (large win, decision-level quality gates per the chunk-Z precedent).
+  Numbers and caveats in [`docs/benchmarks.md`](benchmarks.md).
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this

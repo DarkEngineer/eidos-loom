@@ -259,3 +259,45 @@ and the affine/softmax now carry nh·t rows each. At ~27 ms estimated host
 overhead inside a 124 ms wall the ladder is close to kernel-bound again —
 the next lever is GEMM throughput (tensor cores, larger tiles), not launch
 count.
+
+## GPU device measurements — double-buffered TN GEMM A/B (chunk AC-1, 2027-01-01)
+
+AC-0 (probe instrumentation, same session) put GEMM at **45% of the ladder
+wall** (57 ms of a 127 ms run; 2,053 launches at 9.82 µs = 20 ms host
+overhead, 15%), with the three TN families carrying 84% of GEMM time:
+
+| family | share of GEMM | rate |
+|---|---|---|
+| mlp (t,2048→512) | 19.7 ms | 1.0-1.3 TF/s |
+| fc (t,512→2048) | 15.3 ms | 1.3-1.75 TF/s |
+| qkv (t,512→1536) | 12.5 ms | 1.2-1.7 TF/s |
+| scores+pv+cproj | 8.7 ms | minor |
+
+All at 10-15% of the RTX 3060's fp32 peak. First hypothesis: global-memory
+latency — a tiled kernel that computes K tile `kt` while loading tile
+`kt+16` into a second shared-tile pair should hide the loads behind FMAs.
+
+**Shipped:** `matmul_transposed_b_f32_tiled_db` — the AA tiled TN GEMM with
+two shared-tile pairs (8 KB), K step 16, ONE barrier per K tile, buffer
+selection via `selp` on the shared base address. Same parameter contract and
+grid as the single kernel; the compute reads the same shared values in the
+same FMA order, so the output is **bitwise identical** to the single-buffered
+kernel — the test asserts exactly that (8 shapes: ladder sizes, non-tile-
+aligned, K tails). Device-verified on the RTX 3060: oracle parity + bitwise
+match, JIT clean first try. Shipped as an additive op
+(`GpuGemmTiledOps.MatMulTransposedBF32TiledDb`); **no adapter swap**.
+
+**Measured A/B (probe, exact ladder shapes, 100 iters per kernel per shape):**
+
+| | single | double-buffered | ratio |
+|---|---|---|---|
+| qkv + fc + mlp, all 12 levels | 49 ms | 49 ms | **1.01x** |
+
+Per-shape ratios scatter 0.95-1.09x — noise, no systematic win.
+
+**Conclusion:** the latency hypothesis is falsified — at these shapes the
+kernel is issue/occupancy-bound, not global-latency-bound, so hiding load
+latency behind FMAs buys nothing. The fp32 headroom (1.0-1.75 TF/s vs 11+
+peak) lives in the instruction mix: the inner loop does 4 shared loads per 4
+FMAs. The levers that remain are wider register tiling (more FMAs per shared
+load) or tensor cores (tf32/fp16 MMA) — AC-2 decides on that evidence.
