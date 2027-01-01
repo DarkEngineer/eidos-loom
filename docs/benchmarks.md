@@ -212,3 +212,50 @@ per-head loop further — batched scores GEMM (8→1), batched mask+softmax
 (16→2), batched pv GEMM (8→1), fused scatter (8→1) → ~3,000 launches,
 predicted ~115–130 ms. Tensor cores and fp16 stay deferred: neither reduces
 launch count.
+
+## GPU device measurements — batched attention (chunk AB-2, 2027-01-01)
+
+AB-1's measurement left the ladder launch-bound: 5,413 launches at the
+13.25 µs effective host cost = ~72 ms of host overhead inside the 155 ms
+wall, with the per-head attention loop (5 launches/head × 8 heads × 96 layer
+instances) still the dominant remaining block. Chunk AB-2 batches that loop
+away instead of shrinking it per head.
+
+**What shipped.** New PTX kernel `sgemm_f32_tn_batched` — the chunk-AA tiled
+transposed-B GEMM plus a grid-z batch index, with the batch strides derived
+in-kernel from m/n/k, so the parameter layout is byte-identical to the single
+TN GEMM — runs all nh heads' scores GEMMs in ONE launch. The pv GEMM reuses
+the existing `sgemm_f32_nn_batched` (the head-major (nh, t, hd) layout the
+fused prep produces already matches the batched operand contract). The (t, t)
+attention mask is tiled nh times vertically at upload, so the mask+scale
+affine and the softmax each run as ONE call over all nh·t rows. New PTX
+kernel `head_scatter_all_f32` interleaves the head-major pv output
+(out[r, h·hd + d] = in[h, r, d]) into the (t, g) attention buffer in ONE
+launch. Additive surfaces only: `GpuGemmTiledOps.MatMulTransposedBF32TiledBatched`
+and `GpuAttentionPrepOps.HeadScatterAllF32`; head-major `ScoresAll`/
+`ProbsAll`/`VOutAll` scratch replaces the single-head `Scores`/`Probs`/`VOut`.
+
+| Measurement (RTX 3060 Laptop, Debug, adaptprobe) | Before | After |
+|--------------------------------------------------|--------|-------|
+| Full 12-level ladder (median of 3 runs)          | 155 ms | 124 ms |
+| Kernel launches per generation                   | 5,413  | 2,053 |
+| Estimated host launch overhead                   | ~72 ms | ~27 ms |
+| Cumulative speedup vs the 836 ms pre-G4 baseline | 5.4x   | 6.7x  |
+
+Per-layer attention launches: 53 → 19 (6 GEMM + 13 small kernels); ladder
+total 5,413 → 2,053 (−62%), exactly the −35/layer × 96 layer instances the
+launch model predicts.
+
+**Correctness.** Batched TN GEMM vs the per-head managed oracle over 3 shapes
+(t = 92/130/180, batch = 8, 1e-2 gate); fused scatter bit-exact vs a host
+index-copy oracle over 2 shapes; decode-adapter regression exact (codes,
+logits ≤ 1e-3, zhats ≤ 1e-2, reference grid) — 5/5 device tests, grid YES on
+all 3 probe runs. Both new kernels JIT clean first try.
+
+**Caveats.** The 1.25× ladder win again lands below the launch arithmetic
+(≈45 ms of predicted saving, measured ≈31 ms): the batched kernels do more
+work per launch (grid-z batching amortises launch cost but not GPU time),
+and the affine/softmax now carry nh·t rows each. At ~27 ms estimated host
+overhead inside a 124 ms wall the ladder is close to kernel-bound again —
+the next lever is GEMM throughput (tensor cores, larger tiles), not launch
+count.

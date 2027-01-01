@@ -531,6 +531,31 @@ or native libraries).
   caveats in [`docs/benchmarks.md`](benchmarks.md). Next: AB-2 (batched
   scores/pv GEMMs + batched mask/softmax + fused scatter -> ~3,000 launches,
   predicted ~115-130 ms).
+* **Phase 3r — batched attention on the CUDA decode path (chunk AB-2).**
+  AB-1's measurement left the ladder launch-bound: 5,413 launches at the
+  13.25 µs effective host cost = ~72 ms of overhead inside the 155 ms wall.
+  Chunk AB-2 batches the remaining per-head attention loop instead of
+  shrinking it per head. New PTX kernel `sgemm_f32_tn_batched` (the chunk-AA
+  tiled TN GEMM plus a grid-z batch index, strides derived in-kernel from
+  m/n/k, byte-identical parameter layout) runs all nh heads' scores GEMMs in
+  ONE launch; the pv GEMM reuses the existing `sgemm_f32_nn_batched`; the
+  (t, t) attention mask is tiled nh times vertically at upload so the
+  mask+scale affine and softmax each run as ONE call over all nh*t rows;
+  new PTX kernel `head_scatter_all_f32` interleaves the head-major pv output
+  into the (t, g) attention buffer in ONE launch. New additive ops:
+  `GpuGemmTiledOps.MatMulTransposedBF32TiledBatched` and
+  `GpuAttentionPrepOps.HeadScatterAllF32` (frozen surfaces untouched);
+  head-major `ScoresAll`/`ProbsAll`/`VOutAll` scratch replaces the
+  single-head buffers. Per-layer attention 53 -> 19 launches, ladder total
+  5,413 -> 2,053 (-62%), matching the -35/layer x 96 launch model exactly.
+  Device-verified on the RTX 3060: batched TN GEMM vs per-head managed
+  oracle over 3 shapes, fused scatter bit-exact vs host index copy, adapter
+  regression exact (codes, logits, zhats, committed grid), **ladder
+  155 -> 124 ms (median of 3; 6.7x cumulative from 836)**. Suite 199/199 on
+  the agent. At ~27 ms estimated host overhead inside a 124 ms wall the
+  ladder is close to kernel-bound again; the next lever is GEMM throughput
+  (tensor cores / larger tiles), not launch count. Numbers and caveats in
+  [`docs/benchmarks.md`](benchmarks.md).
   * **G4 (optional):** quantized kernels (int8/fp16) feeding the Phase 4 per-component quantization
     ablation.
 * **Go/no-go:** criteria table in [`docs/ablations.md`](ablations.md) §3, measured with this
