@@ -111,6 +111,60 @@ public class GpuCudaAttentionPrepTests
         }
     }
 
+    [Fact]
+    public void HeadScatterAllF32_MatchesHostIndexOracle_WhenAvailable()
+    {
+        // Chunk AB-2: the fused scatter (8 per-head launches -> 1) copies the
+        // head-major pv output (nh, t, hd) into the interleaved (t, nh*hd)
+        // attention buffer: out[r, h*hd + d] = in[h, r, d]. A pure index copy,
+        // so the oracle is bit-exact.
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            const int g = 512, hd = 64, nh = 8;
+            int[] rows = [92, 180];
+
+            foreach (int t in rows)
+            {
+                float[] vIn = DeterministicMatrix(nh * t * hd, seed: (uint)(31 + t));
+                float[] expected = new float[t * g];
+                for (int r = 0; r < t; r++)
+                {
+                    for (int h = 0; h < nh; h++)
+                    {
+                        for (int d = 0; d < hd; d++)
+                        {
+                            expected[r * g + h * hd + d] = vIn[(h * t + r) * hd + d];
+                        }
+                    }
+                }
+
+                using GpuBuffer dIn = GpuBuffer.Allocate(context, nh * t * hd);
+                using GpuBuffer dOut = GpuBuffer.Allocate(context, t * g);
+                dIn.UploadFrom(vIn);
+
+                GpuAttentionPrepOps.HeadScatterAllF32(context, dIn, dOut, t, g, hd, nh);
+                context.Synchronize();
+
+                float[] actual = new float[t * g];
+                dOut.DownloadTo(actual);
+
+                Assert.True(
+                    actual.Any(x => x != 0f),
+                    $"head scatter (t={t}) produced all-zero output — it did not run");
+                Assert.True(
+                    actual.SequenceEqual(expected),
+                    $"head scatter (t={t}): output differs from the exact index oracle");
+            }
+        }
+    }
+
     private static double Compare(float[] actual, float[] expected)
     {
         double max = 0;

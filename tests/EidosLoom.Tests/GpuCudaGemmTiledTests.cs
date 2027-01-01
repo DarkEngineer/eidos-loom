@@ -82,6 +82,72 @@ public class GpuCudaGemmTiledTests
         }
     }
 
+    [Fact]
+    public void MatMulTransposedBF32TiledBatched_MatchesPerHeadManagedGemm_WhenAvailable()
+    {
+        // Chunk AB-2: the batched transposed-B GEMM (grid-z batch index, strides
+        // derived in-kernel) replaces the eight per-head scores GEMMs with ONE
+        // launch per layer. Oracle: the managed DenseOps.MatMulTransposedB per
+        // head over the same head-major operands. Shapes: the ladder's scores
+        // shape (m = n = t, k = hd) at small/mid/large row counts, batch = nh.
+        GpuComputeContext? context = GpuComputeContext.TryCreate(out string? reason);
+        if (context is null)
+        {
+            Assert.False(string.IsNullOrEmpty(reason));
+            return;
+        }
+
+        using (context)
+        {
+            const int hd = 64, nh = 8;
+            int[] rows = [92, 130, 180];
+
+            foreach (int t in rows)
+            {
+                float[] a = DeterministicMatrix(nh * t * hd, seed: (uint)(17 + t));
+                float[] b = DeterministicMatrix(nh * t * hd, seed: (uint)(101 + t));
+                float[] expected = new float[nh * t * t];
+                float[] aH = new float[t * hd];
+                float[] bH = new float[t * hd];
+                float[] cH = new float[t * t];
+                for (int h = 0; h < nh; h++)
+                {
+                    Array.Copy(a, h * t * hd, aH, 0, t * hd);
+                    Array.Copy(b, h * t * hd, bH, 0, t * hd);
+                    DenseOps.MatMulTransposedB(aH, t, hd, bH, t, cH);
+                    Array.Copy(cH, 0, expected, h * t * t, t * t);
+                }
+
+                using GpuBuffer da = GpuBuffer.Allocate(context, nh * t * hd);
+                using GpuBuffer db = GpuBuffer.Allocate(context, nh * t * hd);
+                using GpuBuffer dc = GpuBuffer.Allocate(context, nh * t * t);
+                da.UploadFrom(a);
+                db.UploadFrom(b);
+
+                GpuGemmTiledOps.MatMulTransposedBF32TiledBatched(context, da, db, dc, t, hd, t, nh);
+                context.Synchronize();
+
+                float[] actual = new float[nh * t * t];
+                dc.DownloadTo(actual);
+
+                double maxDiff = 0;
+                bool anyNonZero = false;
+                for (int i = 0; i < actual.Length; i++)
+                {
+                    maxDiff = Math.Max(maxDiff, Math.Abs(actual[i] - expected[i]));
+                    anyNonZero |= actual[i] != 0f;
+                }
+
+                Assert.True(
+                    anyNonZero,
+                    $"batched tiled matmul produced an all-zero output at t={t} — it did not run");
+                Assert.True(
+                    maxDiff < 1.0e-2,
+                    $"batched tiled matmul t={t}: max abs diff {maxDiff:E2} exceeds 1e-2");
+            }
+        }
+    }
+
     private static float[] DeterministicMatrix(int count, uint seed)
     {
         // Mirrors GpuCudaGemmTests: a bounded, reproducible LCG filler so the oracle
