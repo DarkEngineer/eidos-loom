@@ -149,14 +149,14 @@ internal static class AdaptProbe
                 gemms += 1; other += 2;                          // prefix: embedding + gemm/bias
                 gemms += 1; other += 2;                          // level-0 query gemm + bias/wle
                 other += 2;                                      // AssembleH (2 copies)
-                gemms += nl * 20; other += nl * 34;              // RunBlocks: 20 gemm + 34 small per layer (chunk AB-1)
+                gemms += nl * 6; other += nl * 13;               // RunBlocks: 6 gemm + 13 small per layer (chunk AB-2)
                 other += 1 + 5;                                  // final LN + head (copy/bias/argmax/scale/softmax)
                 gemms += 2;                                      // head gemm + soft-codebook gemm
                 for (int li = 0; li < levels.Length - 1; li++)
                 {
                     other += 1 + 2 + 2 + 1 + 2 + 2 + 1 + 5;      // resample/phi/zhat/area/emb/assemble/LN/head
                     gemms += 1 + 2;                              // level-emb gemm + head gemms
-                    gemms += nl * 20; other += nl * 34;          // RunBlocks (chunk AB-1)
+                    gemms += nl * 6; other += nl * 13;           // RunBlocks (chunk AB-2)
                 }
 
                 other += 4;                                      // final Phi + affine + copy
