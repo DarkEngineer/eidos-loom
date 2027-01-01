@@ -137,7 +137,10 @@ public sealed class EidosEngine : IDisposable
             };
         }
 
-        GpuRun gpu = RunGpu(run, request, cancellationToken);
+        // The decode adapter is synchronous by design (device-verified path);
+        // offload it so concurrent sessions do not pin caller threads.
+        GpuRun gpu = await Task.Run(
+            () => RunGpu(run, request, cancellationToken), cancellationToken);
         return new EidosGenerationResult
         {
             ModelId = modelId,
@@ -184,7 +187,10 @@ public sealed class EidosEngine : IDisposable
             yield break;
         }
 
-        GpuRun gpu = RunGpu(run, request, cancellationToken);
+        // The decode adapter is synchronous by design (device-verified path);
+        // offload it so the first MoveNext does not block the consumer.
+        GpuRun gpu = await Task.Run(
+            () => RunGpu(run, request, cancellationToken), cancellationToken);
         yield return new GenerationCompletedEvent(
             new DecodedText(gpu.TokenIds, gpu.Text),
             new GenerationStats(
