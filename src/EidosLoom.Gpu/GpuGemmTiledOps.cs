@@ -141,6 +141,67 @@ public static class GpuGemmTiledOps
         LaunchWithParams(context, context.SgemmTnBatchedFunction, gridX, gridY, batch, storage, offsets);
     }
 
+    /// <summary>
+    /// Double-buffered variant (chunk AC-1): identical math and parameter
+    /// contract to <see cref="MatMulTransposedBF32Tiled"/> — bitwise-identical
+    /// fp32 output (same FMA order over the same shared values) — but two
+    /// shared-tile pairs let the loads of K tile kt+16 overlap the compute of
+    /// tile kt, hiding global-memory latency behind FMAs. Measured motivation:
+    /// the AC-0 breakdown put the three big TN families (qkv/fc/mlp) at
+    /// 1.0-1.75 TF/s (10-15% of fp32 peak) = 37% of the ladder wall.
+    /// Asynchronous: Synchronize before reading c.
+    /// </summary>
+    public static unsafe void MatMulTransposedBF32TiledDb(
+        GpuComputeContext context, GpuBuffer a, GpuBuffer b, GpuBuffer c,
+        int m, int k, int n)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        ArgumentNullException.ThrowIfNull(c);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(m);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(k);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(n);
+
+        if (a.LengthBytes < (long)m * k * 4)
+        {
+            throw new ArgumentException("the a GPU buffer is too small for m*k floats");
+        }
+
+        if (b.LengthBytes < (long)n * k * 4)
+        {
+            throw new ArgumentException("the b GPU buffer is too small for n*k floats");
+        }
+
+        if (c.LengthBytes < (long)m * n * 4)
+        {
+            throw new ArgumentException("the c GPU buffer is too small for m*n floats");
+        }
+
+        context.Bind();
+
+        // Identical parameter contract to the single kernel: pointers a, b, c as
+        // u64, then m, k, n as i32 (36-byte storage).
+        Span<byte> storage = stackalloc byte[36];
+        Span<int> offsets = stackalloc int[6];
+        WritePointer(storage.Slice(0, 8), a.DevicePointer);
+        WritePointer(storage.Slice(8, 8), b.DevicePointer);
+        WritePointer(storage.Slice(16, 8), c.DevicePointer);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(24, 4), m);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(28, 4), k);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(32, 4), n);
+        offsets[0] = 0;
+        offsets[1] = 8;
+        offsets[2] = 16;
+        offsets[3] = 24;
+        offsets[4] = 28;
+        offsets[5] = 32;
+
+        int gridX = (n + TileSize - 1) / TileSize;
+        int gridY = (m + TileSize - 1) / TileSize;
+        LaunchWithParams(context, context.MatMulTransposedBTiledDbFunction, gridX, gridY, 1, storage, offsets);
+    }
+
     private static void WritePointer(Span<byte> target, UIntPtr pointer)
         => BinaryPrimitives.WriteUInt64LittleEndian(target, pointer.ToUInt64());
 

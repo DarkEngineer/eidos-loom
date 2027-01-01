@@ -1720,6 +1720,286 @@ EXIT:
 }
 """;
 
+    /// <summary>
+    /// matmul_transposed_b_f32_tiled_db — the chunk-AA tiled transposed-B GEMM,
+    /// DOUBLE-BUFFERED (chunk AC-1): two shared-tile pairs (4 × [512] fp32 =
+    /// 8 KB), K step 16, ONE barrier per K tile — the global loads of tile
+    /// kt+16 overlap the compute of tile kt, hiding global-memory latency
+    /// behind FMAs. The compute reads the same shared values in the same order
+    /// as the single-buffered kernel, so the fp32 output is bitwise identical
+    /// (the test asserts exactly that). Same parameter contract as the single
+    /// kernel; launched with grid (ceil(N/32), ceil(M/32)) × 256 threads.
+    /// </summary>
+    public const string MatMulTransposedBF32TiledDb = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry matmul_transposed_b_f32_tiled_db(
+    .param .u64 paramA,
+    .param .u64 paramB,
+    .param .u64 paramC,
+    .param .u32 paramM,
+    .param .u32 paramK,
+    .param .u32 paramN)
+{
+    // Double-buffered shared tiles: two [32][16] A tiles + two [16][32] B
+    // tiles (2048 B each); pair 1 at tileA1/tileB1.
+    .shared .align 4 .f32 tileA0[512]; // [32][16]: A rows x K-step
+    .shared .align 4 .f32 tileB0[512]; // [16][32]: K-step x B rows (= C cols)
+    .shared .align 4 .f32 tileA1[512];
+    .shared .align 4 .f32 tileB1[512];
+
+    .reg .pred  %p<7>;
+    .reg .u32   %r<40>;
+    .reg .f32   %f<14>;
+    .reg .u64   %rd<8>;
+
+    ld.param.u64 %rd1, [paramA];
+    ld.param.u64 %rd2, [paramB];
+    ld.param.u64 %rd3, [paramC];
+    ld.param.u32 %r1, [paramM];
+    ld.param.u32 %r2, [paramK];
+    ld.param.u32 %r3, [paramN];
+
+    mov.u32 %r4, %tid.x;       // 0..255 (1D block, 16x16)
+    shr.u32 %r5, %r4, 4;       // ty = 0..15
+    and.b32 %r4, %r4, 15;      // tx = 0..15
+    mov.u32 %r6, %ctaid.x;     // bx: N tile
+    mov.u32 %r7, %ctaid.y;     // by: M tile
+
+    shl.b32 %r8, %r6, 5;
+    add.u32 %r8, %r8, %r4;     // col0 = bx*32 + tx
+    add.u32 %r9, %r8, 16;      // col1 = col0 + 16
+    shl.b32 %r10, %r7, 5;
+    add.u32 %r10, %r10, %r5;   // row0 = by*32 + ty
+    add.u32 %r11, %r10, 16;    // row1 = row0 + 16
+
+    // Precomputed shared-store offsets (identical to the single kernel)
+    shl.b32 %r12, %r5, 4;
+    add.u32 %r12, %r12, %r4;
+    shl.b32 %r13, %r12, 2;      // offA0 = (ty*16 + tx)*4
+    add.u32 %r14, %r13, 1024;   // offA1 = offA0 + 256*4 (row + 16)
+
+    shl.b32 %r15, %r5, 5;
+    add.u32 %r15, %r15, %r4;
+    shl.b32 %r16, %r15, 2;      // offB0 = (ty*32 + tx)*4
+    add.u32 %r17, %r16, 64;     // offB1 = offB0 + 16*4 (col + 16)
+
+    // Buffer-pair base addresses + the current pair (starts at pair 0)
+    mov.u32 %r32, tileA0;
+    mov.u32 %r33, tileA1;
+    mov.u32 %r34, tileB0;
+    mov.u32 %r35, tileB1;
+    mov.u32 %r21, %r32;         // sA = current A base
+    mov.u32 %r22, %r34;         // sB = current B base
+
+    mov.f32 %f1, 0f00000000;    // c00
+    mov.f32 %f2, 0f00000000;    // c01
+    mov.f32 %f3, 0f00000000;    // c10
+    mov.f32 %f4, 0f00000000;    // c11
+
+    mov.u32 %r18, 0;            // kt: K-tile cursor
+
+    // ---- preload K tile 0 into pair 0 ----
+    add.u32 %r19, %r18, %r4;    // a_col = kt + tx
+    setp.lt.u32 %p3, %r19, %r2;
+    setp.lt.u32 %p2, %r10, %r1;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f5, 0f00000000;
+    @!%p2 bra P_A0;
+    mad.lo.u32 %r20, %r10, %r2, %r19;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f5, [%rd5];
+P_A0:
+    add.u32 %r23, %r21, %r13;
+    st.shared.f32 [%r23], %f5;
+
+    setp.lt.u32 %p2, %r11, %r1;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f6, 0f00000000;
+    @!%p2 bra P_A1;
+    mad.lo.u32 %r20, %r11, %r2, %r19;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f6, [%rd5];
+P_A1:
+    add.u32 %r23, %r21, %r14;
+    st.shared.f32 [%r23], %f6;
+
+    add.u32 %r24, %r18, %r5;    // b_k = kt + ty
+    setp.lt.u32 %p4, %r24, %r2;
+    setp.lt.u32 %p2, %r8, %r3;
+    and.pred %p2, %p2, %p4;
+    mov.f32 %f7, 0f00000000;
+    @!%p2 bra P_B0;
+    mad.lo.u32 %r20, %r8, %r2, %r24;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f7, [%rd5];
+P_B0:
+    add.u32 %r23, %r22, %r16;
+    st.shared.f32 [%r23], %f7;
+
+    setp.lt.u32 %p2, %r9, %r3;
+    and.pred %p2, %p2, %p4;
+    mov.f32 %f8, 0f00000000;
+    @!%p2 bra P_B1;
+    mad.lo.u32 %r20, %r9, %r2, %r24;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f8, [%rd5];
+P_B1:
+    add.u32 %r23, %r22, %r17;
+    st.shared.f32 [%r23], %f8;
+
+    bar.sync 0;                 // pair 0 visible to all threads
+
+LOOP:
+    setp.ge.u32 %p1, %r18, %r2;
+    @%p1 bra T_DONE;
+
+    // Select the other pair (sA == tileA0 ? pair 1 : pair 0)
+    setp.eq.u32 %p5, %r21, %r32;
+    selp.u32 %r36, %r33, %r32, %p5;   // nA
+    selp.u32 %r37, %r35, %r34, %p5;   // nB
+
+    // Load tile kt+16 into the next pair when it exists
+    add.u32 %r38, %r18, 16;           // kt_next
+    setp.lt.u32 %p6, %r38, %r2;
+    @!%p6 bra COMP;
+
+    add.u32 %r19, %r38, %r4;    // a_col = kt_next + tx
+    setp.lt.u32 %p3, %r19, %r2;
+    setp.lt.u32 %p2, %r10, %r1;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f5, 0f00000000;
+    @!%p2 bra L_A0;
+    mad.lo.u32 %r20, %r10, %r2, %r19;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f5, [%rd5];
+L_A0:
+    add.u32 %r23, %r36, %r13;
+    st.shared.f32 [%r23], %f5;
+
+    setp.lt.u32 %p2, %r11, %r1;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f6, 0f00000000;
+    @!%p2 bra L_A1;
+    mad.lo.u32 %r20, %r11, %r2, %r19;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f6, [%rd5];
+L_A1:
+    add.u32 %r23, %r36, %r14;
+    st.shared.f32 [%r23], %f6;
+
+    add.u32 %r24, %r38, %r5;    // b_k = kt_next + ty
+    setp.lt.u32 %p4, %r24, %r2;
+    setp.lt.u32 %p2, %r8, %r3;
+    and.pred %p2, %p2, %p4;
+    mov.f32 %f7, 0f00000000;
+    @!%p2 bra L_B0;
+    mad.lo.u32 %r20, %r8, %r2, %r24;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f7, [%rd5];
+L_B0:
+    add.u32 %r23, %r37, %r16;
+    st.shared.f32 [%r23], %f7;
+
+    setp.lt.u32 %p2, %r9, %r3;
+    and.pred %p2, %p2, %p4;
+    mov.f32 %f8, 0f00000000;
+    @!%p2 bra L_B1;
+    mad.lo.u32 %r20, %r9, %r2, %r24;
+    mul.wide.u32 %rd4, %r20, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f8, [%rd5];
+L_B1:
+    add.u32 %r23, %r37, %r17;
+    st.shared.f32 [%r23], %f8;
+
+COMP:
+    // Compute tile kt from the current pair — identical to the single kernel's
+    // inner loop (same addresses, same FMA order), so results stay bitwise
+    // identical to the single-buffered kernel.
+    mov.u32 %r25, 0;
+K_LOOP:
+    setp.ge.u32 %p1, %r25, 16;
+    @%p1 bra K_DONE;
+
+    shl.b32 %r26, %r5, 4;
+    add.u32 %r26, %r26, %r25;
+    shl.b32 %r26, %r26, 2;
+    add.u32 %r27, %r21, %r26;
+    ld.shared.f32 %f9, [%r27];
+    add.u32 %r27, %r27, 1024;
+    ld.shared.f32 %f10, [%r27];
+
+    shl.b32 %r28, %r25, 5;
+    add.u32 %r28, %r28, %r4;
+    shl.b32 %r28, %r28, 2;
+    add.u32 %r29, %r22, %r28;
+    ld.shared.f32 %f11, [%r29];
+    add.u32 %r29, %r29, 64;
+    ld.shared.f32 %f12, [%r29];
+
+    fma.rn.f32 %f1, %f9, %f11, %f1;
+    fma.rn.f32 %f2, %f9, %f12, %f2;
+    fma.rn.f32 %f3, %f10, %f11, %f3;
+    fma.rn.f32 %f4, %f10, %f12, %f4;
+
+    add.u32 %r25, %r25, 1;
+    bra K_LOOP;
+K_DONE:
+    bar.sync 0;
+
+    // Swap in the next pair and advance
+    mov.u32 %r21, %r36;
+    mov.u32 %r22, %r37;
+    add.u32 %r18, %r18, 16;
+    bra LOOP;
+T_DONE:
+    setp.lt.u32 %p2, %r10, %r1;   // row0 < M
+    setp.lt.u32 %p3, %r11, %r1;   // row1 < M
+    setp.lt.u32 %p4, %r8, %r3;    // col0 < N
+    setp.lt.u32 %p5, %r9, %r3;    // col1 < N
+
+    and.pred %p1, %p2, %p4;
+    @!%p1 bra ST01;
+    mad.lo.u32 %r30, %r10, %r3, %r8;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f1;
+ST01:
+    and.pred %p1, %p2, %p5;
+    @!%p1 bra ST10;
+    mad.lo.u32 %r30, %r10, %r3, %r9;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f2;
+ST10:
+    and.pred %p1, %p3, %p4;
+    @!%p1 bra ST11;
+    mad.lo.u32 %r30, %r11, %r3, %r8;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f3;
+ST11:
+    and.pred %p1, %p3, %p5;
+    @!%p1 bra EXIT;
+    mad.lo.u32 %r30, %r11, %r3, %r9;
+    mul.wide.u32 %rd6, %r30, 4;
+    add.u64 %rd7, %rd3, %rd6;
+    st.global.f32 [%rd7], %f4;
+EXIT:
+    ret;
+}
+""";
+
     // -----------------------------------------------------------------------
     // argmax_rows (Chunk L): per-row first-max index (DenseOps.ArgMaxRows).
     // out[row] = the smallest column index attaining the row maximum — ties

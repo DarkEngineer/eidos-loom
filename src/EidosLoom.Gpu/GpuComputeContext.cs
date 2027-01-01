@@ -32,6 +32,7 @@ public sealed class GpuComputeContext : IDisposable
     private readonly Lazy<UIntPtr> _qkvPrepFunction;
     private readonly Lazy<UIntPtr> _sgemmTnBatchedFunction;
     private readonly Lazy<UIntPtr> _headScatterAllFunction;
+    private readonly Lazy<UIntPtr> _matMulTransposedBTiledDbFunction;
     private readonly Lazy<UIntPtr> _convTransposeStridedFunction;
     private readonly Lazy<UIntPtr> _convStridedFunction;
     private readonly Lazy<UIntPtr> _biasAddFunction;
@@ -112,6 +113,9 @@ public sealed class GpuComputeContext : IDisposable
             LazyThreadSafetyMode.ExecutionAndPublication);
         _headScatterAllFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.HeadScatterAllF32, "head_scatter_all_f32"),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+        _matMulTransposedBTiledDbFunction = new Lazy<UIntPtr>(
+            () => LoadFunction(PtxSources.MatMulTransposedBF32TiledDb, "matmul_transposed_b_f32_tiled_db"),
             LazyThreadSafetyMode.ExecutionAndPublication);
         _convTransposeStridedFunction = new Lazy<UIntPtr>(
             () => LoadFunction(PtxSources.ConvTranspose1dStridedF32, "conv_transpose1d_strided_f32"),
@@ -256,6 +260,8 @@ public sealed class GpuComputeContext : IDisposable
     internal UIntPtr SgemmTnBatchedFunction => _sgemmTnBatchedFunction.Value;
 
     internal UIntPtr HeadScatterAllFunction => _headScatterAllFunction.Value;
+
+    internal UIntPtr MatMulTransposedBTiledDbFunction => _matMulTransposedBTiledDbFunction.Value;
 
     internal UIntPtr ConvTransposeStridedFunction => _convTransposeStridedFunction.Value;
 
