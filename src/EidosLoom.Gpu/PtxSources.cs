@@ -1795,18 +1795,19 @@ EXIT:
     shl.b32 %r11, %r4, 1;       // tx*2 (A tile-local col base)
     shl.b32 %r12, %r5, 1;       // ty*2 (B tile-local krow base)
 
-    // tileA store base = tileA + ty*68 + tx*2 (tile-local, stride 17)
+    // tileA store base = tileA + ty*272 + tx*8 (tile-local; 17 floats = 68 B per row)
     mov.u32 %r13, tileA;
-    shl.b32 %r20, %r5, 6;
-    shl.b32 %r21, %r5, 2;
-    add.u32 %r20, %r20, %r21;   // ty*68
-    add.u32 %r20, %r20, %r11;   // + tx*2
+    shl.b32 %r20, %r5, 8;
+    shl.b32 %r21, %r5, 4;
+    add.u32 %r20, %r20, %r21;   // ty*272
+    shl.b32 %r21, %r4, 3;       // + tx*8
+    add.u32 %r20, %r20, %r21;   // ty*272 + tx*8
     add.u32 %r13, %r13, %r20;
 
-    // tileB store base = tileB + ty*64 + tx*4 (tile-local, stride 32)
+    // tileB store base = tileB + ty*256 + tx*16 (tile-local; 32 floats = 128 B per krow)
     mov.u32 %r15, tileB;
-    shl.b32 %r20, %r5, 6;
-    shl.b32 %r21, %r4, 2;
+    shl.b32 %r20, %r5, 8;
+    shl.b32 %r21, %r4, 4;
     add.u32 %r20, %r20, %r21;
     add.u32 %r15, %r15, %r20;
 
@@ -1875,7 +1876,7 @@ LA00:
     add.u64 %rd5, %rd1, %rd4;
     ld.global.f32 %f25, [%rd5];
 LA01:
-    add.u32 %r23, %r13, 1;
+    add.u32 %r23, %r13, 4;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r9, 1;
@@ -1890,7 +1891,7 @@ LA01:
     add.u64 %rd5, %rd1, %rd4;
     ld.global.f32 %f25, [%rd5];
 LA10:
-    add.u32 %r23, %r13, 17;
+    add.u32 %r23, %r13, 68;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r9, 1;
@@ -1905,7 +1906,7 @@ LA10:
     add.u64 %rd5, %rd1, %rd4;
     ld.global.f32 %f25, [%rd5];
 LA11:
-    add.u32 %r23, %r13, 18;
+    add.u32 %r23, %r13, 72;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r9, 2;
@@ -1920,7 +1921,7 @@ LA11:
     add.u64 %rd5, %rd1, %rd4;
     ld.global.f32 %f25, [%rd5];
 LA20:
-    add.u32 %r23, %r13, 34;
+    add.u32 %r23, %r13, 136;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r9, 2;
@@ -1935,7 +1936,7 @@ LA20:
     add.u64 %rd5, %rd1, %rd4;
     ld.global.f32 %f25, [%rd5];
 LA21:
-    add.u32 %r23, %r13, 35;
+    add.u32 %r23, %r13, 140;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r9, 3;
@@ -1950,7 +1951,7 @@ LA21:
     add.u64 %rd5, %rd1, %rd4;
     ld.global.f32 %f25, [%rd5];
 LA30:
-    add.u32 %r23, %r13, 51;
+    add.u32 %r23, %r13, 204;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r9, 3;
@@ -1965,7 +1966,7 @@ LA30:
     add.u64 %rd5, %rd1, %rd4;
     ld.global.f32 %f25, [%rd5];
 LA31:
-    add.u32 %r23, %r13, 52;
+    add.u32 %r23, %r13, 208;
     st.shared.f32 [%r23], %f25;
 
     // ---- B tile: cols colBase+{0..3}, krows t+ty*2+{0..1} (zero-filled OOB;
@@ -1997,7 +1998,7 @@ LB00:
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f25, [%rd5];
 LB01:
-    add.u32 %r23, %r15, 32;
+    add.u32 %r23, %r15, 128;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r10, 1;
@@ -2012,7 +2013,7 @@ LB01:
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f25, [%rd5];
 LB10:
-    add.u32 %r23, %r15, 1;
+    add.u32 %r23, %r15, 4;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r10, 1;
@@ -2027,7 +2028,7 @@ LB10:
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f25, [%rd5];
 LB11:
-    add.u32 %r23, %r15, 33;
+    add.u32 %r23, %r15, 132;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r10, 2;
@@ -2042,7 +2043,7 @@ LB11:
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f25, [%rd5];
 LB20:
-    add.u32 %r23, %r15, 2;
+    add.u32 %r23, %r15, 8;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r10, 2;
@@ -2057,7 +2058,7 @@ LB20:
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f25, [%rd5];
 LB21:
-    add.u32 %r23, %r15, 34;
+    add.u32 %r23, %r15, 136;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r10, 3;
@@ -2072,7 +2073,7 @@ LB21:
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f25, [%rd5];
 LB30:
-    add.u32 %r23, %r15, 3;
+    add.u32 %r23, %r15, 12;
     st.shared.f32 [%r23], %f25;
 
     add.u32 %r20, %r10, 3;
@@ -2087,7 +2088,7 @@ LB30:
     add.u64 %rd5, %rd2, %rd4;
     ld.global.f32 %f25, [%rd5];
 LB31:
-    add.u32 %r23, %r15, 35;
+    add.u32 %r23, %r15, 140;
     st.shared.f32 [%r23], %f25;
 
     bar.sync 0;
