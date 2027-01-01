@@ -21,6 +21,7 @@ public static class GpuGemmTiledOps
 {
     private const int TileSize = 32;
     private const int ThreadsPerBlock = 256;
+    private const int WideTileThreads = 64; // chunk AC-2 w4 kernel: 8x8 threads, 4x4 sub-tiles
 
     /// <summary>True when the vendor has a shipped tiled GEMM-variant kernel path (CUDA for now).</summary>
     public static bool IsKernelSupported(GpuVendor vendor) => vendor == GpuVendor.Cuda;
@@ -77,7 +78,7 @@ public static class GpuGemmTiledOps
 
         int gridX = (n + TileSize - 1) / TileSize;
         int gridY = (m + TileSize - 1) / TileSize;
-        LaunchWithParams(context, context.MatMulTransposedBTiledFunction, gridX, gridY, 1, storage, offsets);
+        LaunchWithParams(context, context.MatMulTransposedBTiledFunction, gridX, gridY, 1, ThreadsPerBlock, storage, offsets);
     }
 
     /// <summary>
@@ -138,7 +139,7 @@ public static class GpuGemmTiledOps
 
         int gridX = (n + TileSize - 1) / TileSize;
         int gridY = (m + TileSize - 1) / TileSize;
-        LaunchWithParams(context, context.SgemmTnBatchedFunction, gridX, gridY, batch, storage, offsets);
+        LaunchWithParams(context, context.SgemmTnBatchedFunction, gridX, gridY, batch, ThreadsPerBlock, storage, offsets);
     }
 
     /// <summary>
@@ -199,7 +200,68 @@ public static class GpuGemmTiledOps
 
         int gridX = (n + TileSize - 1) / TileSize;
         int gridY = (m + TileSize - 1) / TileSize;
-        LaunchWithParams(context, context.MatMulTransposedBTiledDbFunction, gridX, gridY, 1, storage, offsets);
+        LaunchWithParams(context, context.MatMulTransposedBTiledDbFunction, gridX, gridY, 1, ThreadsPerBlock, storage, offsets);
+    }
+
+    /// <summary>
+    /// Wider-register-tile variant (chunk AC-2): identical math, parameter
+    /// contract, and grid to <see cref="MatMulTransposedBF32Tiled"/> —
+    /// bitwise-identical fp32 output — but 64 threads (8x8) each computing a
+    /// 4x4 register sub-tile: 8 shared loads + 16 FMAs per k instead of 4 +
+    /// 4, doubling the FMA-per-load ratio that AC-1's falsified latency
+    /// hypothesis proved is the fp32 bottleneck. tileA is padded to stride
+    /// 17 for bank-conflict-free distinct-row reads. Asynchronous:
+    /// Synchronize before reading c.
+    /// </summary>
+    public static unsafe void MatMulTransposedBF32TiledW4(
+        GpuComputeContext context, GpuBuffer a, GpuBuffer b, GpuBuffer c,
+        int m, int k, int n)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
+        ArgumentNullException.ThrowIfNull(c);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(m);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(k);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(n);
+
+        if (a.LengthBytes < (long)m * k * 4)
+        {
+            throw new ArgumentException("the a GPU buffer is too small for m*k floats");
+        }
+
+        if (b.LengthBytes < (long)n * k * 4)
+        {
+            throw new ArgumentException("the b GPU buffer is too small for n*k floats");
+        }
+
+        if (c.LengthBytes < (long)m * n * 4)
+        {
+            throw new ArgumentException("the c GPU buffer is too small for m*n floats");
+        }
+
+        context.Bind();
+
+        // Identical parameter contract to the single kernel: pointers a, b, c as
+        // u64, then m, k, n as i32 (36-byte storage).
+        Span<byte> storage = stackalloc byte[36];
+        Span<int> offsets = stackalloc int[6];
+        WritePointer(storage.Slice(0, 8), a.DevicePointer);
+        WritePointer(storage.Slice(8, 8), b.DevicePointer);
+        WritePointer(storage.Slice(16, 8), c.DevicePointer);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(24, 4), m);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(28, 4), k);
+        BinaryPrimitives.WriteInt32LittleEndian(storage.Slice(32, 4), n);
+        offsets[0] = 0;
+        offsets[1] = 8;
+        offsets[2] = 16;
+        offsets[3] = 24;
+        offsets[4] = 28;
+        offsets[5] = 32;
+
+        int gridX = (n + TileSize - 1) / TileSize;
+        int gridY = (m + TileSize - 1) / TileSize;
+        LaunchWithParams(context, context.MatMulTransposedBTiledW4Function, gridX, gridY, 1, WideTileThreads, storage, offsets);
     }
 
     private static void WritePointer(Span<byte> target, UIntPtr pointer)
@@ -207,7 +269,7 @@ public static class GpuGemmTiledOps
 
     private static unsafe void LaunchWithParams(
         GpuComputeContext context, UIntPtr function, int gridX, int gridY,
-        int gridZ, Span<byte> storage, Span<int> offsets)
+        int gridZ, int threadsPerBlock, Span<byte> storage, Span<int> offsets)
     {
         // Kernel parameters live in stack memory; kernelParams points at each value. The
         // storage stackalloc'd by the caller stays alive for the synchronous launch.
@@ -224,7 +286,7 @@ public static class GpuGemmTiledOps
             int status = context.Api.LaunchKernel(
                 function,
                 (uint)gridX, (uint)gridY, (uint)gridZ,
-                ThreadsPerBlock, 1, 1,
+                (uint)threadsPerBlock, 1, 1,
                 0, UIntPtr.Zero,
                 (IntPtr)pointersPin, IntPtr.Zero);
             if (status != 0)

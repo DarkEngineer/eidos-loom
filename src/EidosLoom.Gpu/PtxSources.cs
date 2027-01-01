@@ -1721,6 +1721,577 @@ EXIT:
 """;
 
     /// <summary>
+    /// matmul_transposed_b_f32_tiled_w4 — the chunk-AA tiled transposed-B GEMM
+    /// with WIDER register tiling (chunk AC-2): the same 32x32 block tile,
+    /// grid, and parameter contract, but 64 threads (8x8) each computing a
+    /// 4x4 register sub-tile — 8 shared loads + 16 FMAs per k instead of the
+    /// single kernel's 4 + 4, doubling the FMA-per-load ratio. AC-1 falsified
+    /// the global-latency hypothesis (double buffering measured 1.01x),
+    /// proving the fp32 bottleneck is the instruction mix; this kernel
+    /// attacks exactly that. tileA is padded to stride 17 so the four
+    /// distinct-row A reads per warp hit four distinct banks (stride 16
+    /// collides once reads stop being broadcasts); tileB keeps stride 32 (B
+    /// reads are tx broadcasts — conflict-free). Output is bitwise identical
+    /// to the single kernel (one FMA per output element per k, ascending,
+    /// over the same zero-filled shared values). Launched with grid
+    /// (ceil(N/32), ceil(M/32)) and 64 threads. Parameters: pointers a, b, c
+    /// (u64), then m, k, n (u32) — the same byte layout as GpuGemmOps.
+    /// </summary>
+    public const string MatMulTransposedBF32TiledW4 = """
+.version 7.0
+.target sm_60
+.address_size 64
+
+.visible .entry matmul_transposed_b_f32_tiled_w4(
+    .param .u64 paramA,
+    .param .u64 paramB,
+    .param .u64 paramC,
+    .param .u32 paramM,
+    .param .u32 paramK,
+    .param .u32 paramN)
+{
+    // Chunk AC-2: the chunk-AA 32x32 tiled TN GEMM with WIDER register
+    // tiling — 64 threads (8x8) each computing a 4x4 register sub-tile, so
+    // the inner loop does 8 shared loads + 16 FMAs per k (2 FMA per load)
+    // instead of the single kernel's 4 loads + 4 FMAs (1 per load). AC-1
+    // falsified the latency hypothesis (double buffering = 1.01x), locating
+    // the fp32 bottleneck in the instruction mix; this kernel attacks it.
+    // tileA is padded to stride 17: the four distinct-row A reads per warp
+    // then hit four distinct banks (stride 16 maps every row to banks
+    // {k, 16+k} — a 4-way conflict once reads stop being broadcasts);
+    // tileB keeps stride 32 (B reads are tx broadcasts — conflict-free).
+    // Same parameter contract, grid, and math as the single kernel: every
+    // output element accumulates exactly one FMA per k in ascending order
+    // over the same (zero-filled) shared values, so results are bitwise
+    // identical to the single kernel. Launched with grid
+    // (ceil(N/32), ceil(M/32)) and 64 threads.
+    .shared .align 4 .f32 tileA[544]; // [32][17]: A rows x K-step, padded
+    .shared .align 4 .f32 tileB[512]; // [16][32]: K-step x B rows (= C cols)
+
+    .reg .pred  %p<6>;
+    .reg .u32   %r<40>;
+    .reg .f32   %f<28>;
+    .reg .u64   %rd<6>;
+
+    ld.param.u64 %rd1, [paramA];
+    ld.param.u64 %rd2, [paramB];
+    ld.param.u64 %rd3, [paramC];
+    ld.param.u32 %r1, [paramM];
+    ld.param.u32 %r2, [paramK];
+    ld.param.u32 %r3, [paramN];
+
+    mov.u32 %r4, %tid.x;        // 0..63 (1D block, 8x8)
+    shr.u32 %r5, %r4, 3;        // ty = 0..7
+    and.b32 %r4, %r4, 7;        // tx = 0..7
+    mov.u32 %r6, %ctaid.x;      // bx: N tile
+    mov.u32 %r7, %ctaid.y;      // by: M tile
+
+    shl.b32 %r9, %r7, 5;
+    shl.b32 %r20, %r5, 2;
+    add.u32 %r9, %r9, %r20;     // rowBase = by*32 + ty*4 (global row)
+    shl.b32 %r10, %r6, 5;
+    shl.b32 %r20, %r4, 2;
+    add.u32 %r10, %r10, %r20;   // colBase = bx*32 + tx*4 (global col)
+    shl.b32 %r11, %r4, 1;       // tx*2 (A tile-local col base)
+    shl.b32 %r12, %r5, 1;       // ty*2 (B tile-local krow base)
+
+    // tileA store base = tileA + ty*68 + tx*2 (tile-local, stride 17)
+    mov.u32 %r13, tileA;
+    shl.b32 %r20, %r5, 6;
+    shl.b32 %r21, %r5, 2;
+    add.u32 %r20, %r20, %r21;   // ty*68
+    add.u32 %r20, %r20, %r11;   // + tx*2
+    add.u32 %r13, %r13, %r20;
+
+    // tileB store base = tileB + ty*64 + tx*4 (tile-local, stride 32)
+    mov.u32 %r15, tileB;
+    shl.b32 %r20, %r5, 6;
+    shl.b32 %r21, %r4, 2;
+    add.u32 %r20, %r20, %r21;
+    add.u32 %r15, %r15, %r20;
+
+    // Inner-loop bases: aBase_i = tileA + (ty*4+i)*68; bBase_j = tileB + (tx*4+j)*4
+    mov.u32 %r20, tileA;
+    mad.lo.u32 %r25, %r5, 272, %r20;
+    add.u32 %r26, %r25, 68;
+    add.u32 %r27, %r25, 136;
+    add.u32 %r28, %r25, 204;
+    mov.u32 %r20, tileB;
+    mad.lo.u32 %r29, %r4, 16, %r20;
+    add.u32 %r30, %r29, 4;
+    add.u32 %r31, %r29, 8;
+    add.u32 %r32, %r29, 12;
+
+    mov.f32 %f1, 0f00000000;    // acc[0][0]
+    mov.f32 %f2, 0f00000000;    // acc[0][1]
+    mov.f32 %f3, 0f00000000;    // acc[0][2]
+    mov.f32 %f4, 0f00000000;    // acc[0][3]
+    mov.f32 %f5, 0f00000000;    // acc[1][0]
+    mov.f32 %f6, 0f00000000;    // acc[1][1]
+    mov.f32 %f7, 0f00000000;    // acc[1][2]
+    mov.f32 %f8, 0f00000000;    // acc[1][3]
+    mov.f32 %f9, 0f00000000;    // acc[2][0]
+    mov.f32 %f10, 0f00000000;    // acc[2][1]
+    mov.f32 %f11, 0f00000000;    // acc[2][2]
+    mov.f32 %f12, 0f00000000;    // acc[2][3]
+    mov.f32 %f13, 0f00000000;    // acc[3][0]
+    mov.f32 %f14, 0f00000000;    // acc[3][1]
+    mov.f32 %f15, 0f00000000;    // acc[3][2]
+    mov.f32 %f16, 0f00000000;    // acc[3][3]
+
+    mov.u32 %r16, 0;            // t: K-tile cursor
+T_LOOP:
+    setp.ge.u32 %p1, %r16, %r2;
+    @%p1 bra T_DONE;
+
+    add.u32 %r17, %r16, %r12;   // B krow base = t + ty*2
+    add.u32 %r18, %r16, %r11;   // A col base = t + tx*2
+
+    // ---- A tile: rows rowBase+{0..3}, cols t+tx*2+{0..1} (zero-filled OOB) ----
+    add.u32 %r20, %r9, 0;
+    add.u32 %r21, %r18, 0;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA00;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA00:
+    add.u32 %r23, %r13, 0;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r9, 0;
+    add.u32 %r21, %r18, 1;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA01;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA01:
+    add.u32 %r23, %r13, 1;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r9, 1;
+    add.u32 %r21, %r18, 0;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA10;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA10:
+    add.u32 %r23, %r13, 17;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r9, 1;
+    add.u32 %r21, %r18, 1;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA11;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA11:
+    add.u32 %r23, %r13, 18;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r9, 2;
+    add.u32 %r21, %r18, 0;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA20;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA20:
+    add.u32 %r23, %r13, 34;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r9, 2;
+    add.u32 %r21, %r18, 1;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA21;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA21:
+    add.u32 %r23, %r13, 35;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r9, 3;
+    add.u32 %r21, %r18, 0;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA30;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA30:
+    add.u32 %r23, %r13, 51;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r9, 3;
+    add.u32 %r21, %r18, 1;
+    setp.lt.u32 %p2, %r20, %r1;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LA31;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd1, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LA31:
+    add.u32 %r23, %r13, 52;
+    st.shared.f32 [%r23], %f25;
+
+    // ---- B tile: cols colBase+{0..3}, krows t+ty*2+{0..1} (zero-filled OOB;
+    //      TN layout: b is [n, k] row-major, address col*K + krow) ----
+    add.u32 %r20, %r10, 0;
+    add.u32 %r21, %r17, 0;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB00;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB00:
+    add.u32 %r23, %r15, 0;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r10, 0;
+    add.u32 %r21, %r17, 1;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB01;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB01:
+    add.u32 %r23, %r15, 32;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r10, 1;
+    add.u32 %r21, %r17, 0;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB10;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB10:
+    add.u32 %r23, %r15, 1;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r10, 1;
+    add.u32 %r21, %r17, 1;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB11;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB11:
+    add.u32 %r23, %r15, 33;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r10, 2;
+    add.u32 %r21, %r17, 0;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB20;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB20:
+    add.u32 %r23, %r15, 2;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r10, 2;
+    add.u32 %r21, %r17, 1;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB21;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB21:
+    add.u32 %r23, %r15, 34;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r10, 3;
+    add.u32 %r21, %r17, 0;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB30;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB30:
+    add.u32 %r23, %r15, 3;
+    st.shared.f32 [%r23], %f25;
+
+    add.u32 %r20, %r10, 3;
+    add.u32 %r21, %r17, 1;
+    setp.lt.u32 %p2, %r20, %r3;
+    setp.lt.u32 %p3, %r21, %r2;
+    and.pred %p2, %p2, %p3;
+    mov.f32 %f25, 0f00000000;
+    @!%p2 bra LB31;
+    mad.lo.u32 %r22, %r20, %r2, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd2, %rd4;
+    ld.global.f32 %f25, [%rd5];
+LB31:
+    add.u32 %r23, %r15, 35;
+    st.shared.f32 [%r23], %f25;
+
+    bar.sync 0;
+
+    // ---- Inner K loop: k = 0..15 (zero-padded tail costs nothing) ----
+    mov.u32 %r33, 0;            // k*4
+    mov.u32 %r34, 0;            // k*128
+    mov.u32 %r35, 0;            // k cursor
+K_LOOP:
+    add.u32 %r37, %r25, %r33;
+    ld.shared.f32 %f17, [%r37];
+    add.u32 %r37, %r26, %r33;
+    ld.shared.f32 %f18, [%r37];
+    add.u32 %r37, %r27, %r33;
+    ld.shared.f32 %f19, [%r37];
+    add.u32 %r37, %r28, %r33;
+    ld.shared.f32 %f20, [%r37];
+    add.u32 %r37, %r29, %r34;
+    ld.shared.f32 %f21, [%r37];
+    add.u32 %r37, %r30, %r34;
+    ld.shared.f32 %f22, [%r37];
+    add.u32 %r37, %r31, %r34;
+    ld.shared.f32 %f23, [%r37];
+    add.u32 %r37, %r32, %r34;
+    ld.shared.f32 %f24, [%r37];
+
+    fma.rn.f32 %f1, %f17, %f21, %f1;
+    fma.rn.f32 %f2, %f17, %f22, %f2;
+    fma.rn.f32 %f3, %f17, %f23, %f3;
+    fma.rn.f32 %f4, %f17, %f24, %f4;
+    fma.rn.f32 %f5, %f18, %f21, %f5;
+    fma.rn.f32 %f6, %f18, %f22, %f6;
+    fma.rn.f32 %f7, %f18, %f23, %f7;
+    fma.rn.f32 %f8, %f18, %f24, %f8;
+    fma.rn.f32 %f9, %f19, %f21, %f9;
+    fma.rn.f32 %f10, %f19, %f22, %f10;
+    fma.rn.f32 %f11, %f19, %f23, %f11;
+    fma.rn.f32 %f12, %f19, %f24, %f12;
+    fma.rn.f32 %f13, %f20, %f21, %f13;
+    fma.rn.f32 %f14, %f20, %f22, %f14;
+    fma.rn.f32 %f15, %f20, %f23, %f15;
+    fma.rn.f32 %f16, %f20, %f24, %f16;
+
+    add.u32 %r33, %r33, 4;
+    add.u32 %r34, %r34, 128;
+    add.u32 %r35, %r35, 1;
+    setp.ge.u32 %p1, %r35, 16;
+    @!%p1 bra K_LOOP;
+
+    bar.sync 0;
+    add.u32 %r16, %r16, 16;
+    bra T_LOOP;
+T_DONE:
+    // ---- Epilogue: 16 predicated stores (row < M && col < N) ----
+    add.u32 %r20, %r9, 0;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 0;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f1;
+    add.u32 %r20, %r9, 0;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 1;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f2;
+    add.u32 %r20, %r9, 0;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 2;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f3;
+    add.u32 %r20, %r9, 0;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 3;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f4;
+    add.u32 %r20, %r9, 1;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 0;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f5;
+    add.u32 %r20, %r9, 1;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 1;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f6;
+    add.u32 %r20, %r9, 1;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 2;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f7;
+    add.u32 %r20, %r9, 1;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 3;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f8;
+    add.u32 %r20, %r9, 2;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 0;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f9;
+    add.u32 %r20, %r9, 2;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 1;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f10;
+    add.u32 %r20, %r9, 2;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 2;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f11;
+    add.u32 %r20, %r9, 2;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 3;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f12;
+    add.u32 %r20, %r9, 3;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 0;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f13;
+    add.u32 %r20, %r9, 3;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 1;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f14;
+    add.u32 %r20, %r9, 3;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 2;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f15;
+    add.u32 %r20, %r9, 3;
+    setp.lt.u32 %p1, %r20, %r1;
+    add.u32 %r21, %r10, 3;
+    setp.lt.u32 %p2, %r21, %r3;
+    and.pred %p3, %p1, %p2;
+    mad.lo.u32 %r22, %r20, %r3, %r21;
+    mul.wide.u32 %rd4, %r22, 4;
+    add.u64 %rd5, %rd3, %rd4;
+    @%p3 st.global.f32 [%rd5], %f16;
+EXIT:
+    ret;
+}
+""";
+
+    /// <summary>
     /// matmul_transposed_b_f32_tiled_db — the chunk-AA tiled transposed-B GEMM,
     /// DOUBLE-BUFFERED (chunk AC-1): two shared-tile pairs (4 × [512] fp32 =
     /// 8 KB), K step 16, ONE barrier per K tile — the global loads of tile
